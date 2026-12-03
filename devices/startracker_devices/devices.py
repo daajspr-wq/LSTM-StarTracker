@@ -91,17 +91,33 @@ class _Device:
         with translate():
             return bool(self._dev.Connected)
 
+    def _uses_connect_method(self) -> bool:
+        """Connect()/Disconnect() n'existent qu'à partir des interfaces ASCOM version 4 (Platform 7).
+
+        Beaucoup de drivers (SynScan, ZWO, EQMOD...) sont plus anciens : on passe alors
+        par la propriété Connected, comme les logiciels d'avant la Platform 7.
+        """
+        return int(_opt(lambda: self._dev.InterfaceVersion, 0) or 0) >= 4
+
+    def _set_connected(self, value: bool, timeout_s: float, what: str) -> None:
+        if self._uses_connect_method():
+            try:
+                self._dev.Connect() if value else self._dev.Disconnect()
+                _wait_until(lambda: not _opt(lambda: self._dev.Connecting, False), timeout_s, what)
+                return
+            except (ax.NotImplementedException, ax.ActionNotImplementedException, ax.AlpacaRequestException):
+                pass                                    # serveur sans Connect() : repli ci-dessous
+        self._dev.Connected = value
+
     def connect(self, timeout_s: float = 30.0) -> None:
         with translate():
-            self._dev.Connect()
-            _wait_until(lambda: not self._dev.Connecting, timeout_s, "connexion")
+            self._set_connected(True, timeout_s, "connexion")
             if not self._dev.Connected:
                 raise DeviceUnavailable(f"connexion à {self.info_ref.name} impossible")
 
     def disconnect(self, timeout_s: float = 30.0) -> None:
         with translate():
-            self._dev.Disconnect()
-            _wait_until(lambda: not self._dev.Connecting, timeout_s, "déconnexion")
+            self._set_connected(False, timeout_s, "déconnexion")
 
     def _close(self) -> None:
         try:
@@ -282,7 +298,11 @@ class Mount(_Device):
                 raise DeviceNotReady("monture parquée")
             t.PulseGuide(_GUIDE[direction], int(duration_ms))
             if wait:
-                _wait_until(lambda: not t.IsPulseGuiding, duration_ms / 1000.0 + 5.0, "impulsion de guidage")
+                if _opt(lambda: t.IsPulseGuiding, None) is None:      # propriété absente : on attend la durée
+                    time.sleep(duration_ms / 1000.0)
+                else:
+                    _wait_until(lambda: not _opt(lambda: t.IsPulseGuiding, False),
+                                duration_ms / 1000.0 + 5.0, "impulsion de guidage")
 
     def move_axis(self, axis: Axis, rate_deg_per_s: float) -> None:
         """Fait tourner un axe à vitesse constante. 0 = arrêt de l'axe."""

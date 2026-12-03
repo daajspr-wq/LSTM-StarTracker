@@ -298,3 +298,35 @@ def test_json_image_fallback(tmp_path):
             assert read_fits(res.fits_path)[0].shape == (240, 320)
     finally:
         srv.stop()
+
+
+# ── drivers anciens (interface ASCOM v3 : SynScan, ZWO, EQMOD...) ──
+
+@pytest.mark.fake_only
+def test_legacy_driver_without_connect_method(tmp_path):
+    """Pas de Connect()/Connecting ni de IsPulseGuiding : repli sur la propriété Connected."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).parent))
+    from fake_alpaca import FakeAlpacaServer
+    srv = FakeAlpacaServer(port=0, legacy=True).start()
+    try:
+        with Devices(servers=[srv.address], discover=False) as d:
+            m = d.mount(f"{srv.address}/telescope/0")
+            m.connect()
+            assert m.connected
+            m.unpark()
+            m.set_tracking(TrackingMode.SIDEREAL)
+            d0 = m.state().coordinates.dec_degrees
+            m.pulse_guide(GuideDirection.NORTH, 1000)
+            assert m.state().coordinates.dec_degrees > d0
+            m.disconnect()
+            assert not m.connected
+
+            cam = d.camera(f"{srv.address}/camera/0")
+            cam.connect()
+            cam.configure(bin_x=4)
+            assert read_fits(cam.expose(0.2, tmp_path, "legacy").fits_path)[0].shape == (240, 320)
+            cam.disconnect()
+            assert not cam.connected
+    finally:
+        srv.stop()

@@ -64,7 +64,8 @@ class FakeTelescope:
     ALWAYS = {"interfaceversion", "name", "description", "driverinfo", "driverversion",
               "supportedactions", "connected", "connecting", "connect", "disconnect"}
 
-    def __init__(self, lat=48.82, lon=2.39) -> None:
+    def __init__(self, lat=48.82, lon=2.39, interface_version=4, missing=()) -> None:
+        self.interface_version, self.missing = interface_version, set(missing)
         self.lock = threading.RLock()
         self.lat, self.lon = lat, lon
         self.connected = False
@@ -118,6 +119,8 @@ class FakeTelescope:
 
     def handle(self, verb: str, method: str, p: dict):
         with self.lock:
+            if method in self.missing:
+                raise AlpacaError(NOT_IMPLEMENTED, f"{method} non implémenté")
             if method not in self.ALWAYS and not self.connected:
                 raise AlpacaError(NOT_CONNECTED, "monture non connectée")
             self._advance()
@@ -125,7 +128,7 @@ class FakeTelescope:
             if verb == "GET":
                 alt, az, ha = self._altaz(ra, dec)
                 values = {
-                    "interfaceversion": 4, "name": "Fake Telescope", "description": "Monture simulée",
+                    "interfaceversion": self.interface_version, "name": "Fake Telescope", "description": "Monture simulée",
                     "driverinfo": "fake_alpaca.py", "driverversion": "1.0", "supportedactions": [],
                     "connected": self.connected, "connecting": False,
                     "rightascension": ra, "declination": dec, "altitude": alt, "azimuth": az,
@@ -225,7 +228,8 @@ class FakeCamera:
     ALWAYS = FakeTelescope.ALWAYS
     W, H, MAX_BIN = 1280, 960, 4
 
-    def __init__(self) -> None:
+    def __init__(self, interface_version=4, missing=()) -> None:
+        self.interface_version, self.missing = interface_version, set(missing)
         self.lock = threading.RLock()
         self.connected = False
         self.gain, self.offset = 100, 10
@@ -267,6 +271,8 @@ class FakeCamera:
 
     def handle(self, verb: str, method: str, p: dict):
         with self.lock:
+            if method in self.missing:
+                raise AlpacaError(NOT_IMPLEMENTED, f"{method} non implémenté")
             if method not in self.ALWAYS and not self.connected:
                 raise AlpacaError(NOT_CONNECTED, "caméra non connectée")
             self._tick()
@@ -274,7 +280,7 @@ class FakeCamera:
             if verb == "GET":
                 start, dur = self.last
                 values = {
-                    "interfaceversion": 4, "name": "Fake Camera", "description": "Caméra simulée",
+                    "interfaceversion": self.interface_version, "name": "Fake Camera", "description": "Caméra simulée",
                     "driverinfo": "fake_alpaca.py", "driverversion": "1.0", "supportedactions": [],
                     "connected": self.connected, "connecting": False,
                     "camerastate": 2 if busy else 0, "cameraxsize": self.W, "cameraysize": self.H,
@@ -368,8 +374,13 @@ class FakeCamera:
 # ───────────────────────── Serveur HTTP ─────────────────────────
 
 class FakeAlpacaServer:
-    def __init__(self, port: int = 0, host: str = "127.0.0.1", imagebytes: bool = True) -> None:
-        self.telescope, self.camera = FakeTelescope(), FakeCamera()
+    def __init__(self, port: int = 0, host: str = "127.0.0.1", imagebytes: bool = True,
+                 legacy: bool = False) -> None:
+        """legacy=True imite un driver ancien (interface version 3, comme SynScan, ZWO ou EQMOD) :
+        pas de Connect()/Disconnect()/Connecting, ni de IsPulseGuiding."""
+        old = ("connect", "disconnect", "connecting")
+        self.telescope = FakeTelescope(interface_version=3, missing=old + ("ispulseguiding",)) if legacy else FakeTelescope()
+        self.camera = FakeCamera(interface_version=3, missing=old) if legacy else FakeCamera()
         self.imagebytes = imagebytes
         self._stid = 0
         outer = self
@@ -455,8 +466,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Faux serveur Alpaca (monture + caméra)")
     ap.add_argument("--port", type=int, default=32323)
     ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--legacy", action="store_true", help="imiter un driver ancien (interface ASCOM v3)")
     args = ap.parse_args()
-    srv = FakeAlpacaServer(args.port, args.host).start()
+    srv = FakeAlpacaServer(args.port, args.host, legacy=args.legacy).start()
     print(f"Faux serveur Alpaca sur {srv.address} (Ctrl+C pour arrêter)")
     try:
         while True:
