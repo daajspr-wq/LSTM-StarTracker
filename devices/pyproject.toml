@@ -4,17 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "startracker-devices"
-version = "0.2.0"
+version = "0.3.0"
 description = "Pilotage de montures et caméras via ASCOM Alpaca pour le projet LSTM-StarTracker"
 requires-python = ">=3.10"
 dependencies = [
     "alpyca>=3.1,<4",
     "numpy>=1.26",
-    "astropy>=6.0",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# Comparaisons avec astropy dans les tests (sautées s'il n'est pas installé)
+check = ["astropy>=6.0"]
 
 [tool.setuptools]
 packages = ["startracker_devices"]

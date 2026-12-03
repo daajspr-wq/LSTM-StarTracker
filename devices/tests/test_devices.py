@@ -4,11 +4,9 @@ import time
 from pathlib import Path
 
 import pytest
-from astropy.io import fits
-
 from startracker_devices import (Axis, Coordinates, DeviceKind, DeviceNotFound, DeviceNotReady, Devices,
                                  DeviceUnavailable, Epoch, GuideDirection, InvalidParameter, NotSupported,
-                                 OperationAborted, TrackingMode, convert_coordinates)
+                                 OperationAborted, TrackingMode, convert_coordinates, read_fits)
 
 
 def ready(mount, mode=TrackingMode.SIDEREAL):
@@ -247,11 +245,10 @@ def test_expose_writes_fits(camera, tmp_path):
                         on_progress=lambda e, t: seen.append(e), extra_header={"OBJECT": "test"})
     assert res.fits_path == (tmp_path / "t1.fits").resolve()
     assert seen, "on_progress n'a jamais été appelé"
-    with fits.open(res.fits_path) as hdul:
-        data, hdr = hdul[0].data, hdul[0].header
-        assert data.shape == (res.height_px, res.width_px) == (info.height_px, info.width_px)
-        assert hdr["EXPTIME"] == pytest.approx(res.exposure_s, rel=0.01)
-        assert hdr["OBJECT"] == "test" and "DATE-OBS" in hdr
+    data, hdr = read_fits(res.fits_path)
+    assert data.shape == (res.height_px, res.width_px) == (info.height_px, info.width_px)
+    assert hdr["EXPTIME"] == pytest.approx(res.exposure_s, rel=0.01)
+    assert hdr["OBJECT"] == "test" and "DATE-OBS" in hdr
 
 
 def test_binned_exposure_has_binned_shape(camera, tmp_path):
@@ -269,6 +266,8 @@ def test_expose_rejects_bad_args(camera, tmp_path):
     camera.connect()
     with pytest.raises(InvalidParameter):
         camera.expose(0.5, tmp_path / "absent")
+    with pytest.raises(InvalidParameter):                     # mot-clé FITS trop long : refusé avant la pose
+        camera.expose(0.5, tmp_path, extra_header={"OBSERVATEUR": "Alex"})
     with pytest.raises(InvalidParameter):
         camera.expose(-1, tmp_path)
 
@@ -296,7 +295,6 @@ def test_json_image_fallback(tmp_path):
             cam.connect()
             cam.configure(bin_x=4)            # petite image : le JSON est lent
             res = cam.expose(0.2, tmp_path, "json")
-            with fits.open(res.fits_path) as hdul:
-                assert hdul[0].data.shape == (240, 320)
+            assert read_fits(res.fits_path)[0].shape == (240, 320)
     finally:
         srv.stop()

@@ -1,7 +1,8 @@
 # startracker-devices
 
 Couche « matériel » du projet : piloter la monture et la caméra depuis Python, via **ASCOM Alpaca**.
-Tout est en Python, sans programme compilé de notre côté, donc rien à signer.
+Tout est en Python, sans programme compilé de notre côté, donc rien à signer. Seules dépendances :
+`alpyca` (la bibliothèque officielle d'ASCOM, en Python pur) et `numpy`.
 
 ```
 Application (Python) ──HTTP──► ASCOM Remote ──► driver ASCOM ──► monture / caméra   (vrai matériel)
@@ -19,7 +20,7 @@ ASCOM Remote et OmniSim sont tous les deux installés avec la **plateforme ASCOM
    ```powershell
    py -3.13 -m venv .venv
    .\.venv\Scripts\Activate.ps1
-   pip install -e ".[dev]"
+   python -m pip install -e ".[dev]"
    ```
 
    L'option `-e` installe le paquet en mode développement : `import startracker_devices`
@@ -29,13 +30,18 @@ ASCOM Remote et OmniSim sont tous les deux installés avec la **plateforme ASCOM
 3. Vérifier :
 
    ```powershell
-   pytest -q                     # 27 tests contre le faux serveur intégré, sans rien lancer d'autre
+   python -m pytest -q           # 34 passed, 2 skipped, contre le faux serveur intégré
    ```
 
-### Si Windows bloque numpy ou astropy (Smart App Control)
+### Si Windows bloque quelque chose (Smart App Control)
 
-Le message ressemble à « Une stratégie de contrôle d'application a bloqué ce fichier ». Dans ce cas,
-faire tourner la partie Python dans **WSL** (Ubuntu) au lieu de Windows. OmniSim et ASCOM Remote restent
+Le message ressemble à « Une stratégie de contrôle d'application a bloqué ce fichier ».
+
+- **`pip.exe`, `pytest.exe`** : ce sont de petits lanceurs non signés créés dans chaque environnement.
+  Toujours passer par Python, qui est signé : `python -m pip ...`, `python -m pytest ...`.
+- **Une bibliothèque compilée** : c'est pour ça que la bibliothèque n'utilise pas astropy (bloqué sur
+  certains PC) et réimplémente en Python pur la conversion de coordonnées et l'écriture des FITS.
+  Si `numpy` était bloqué à son tour, faire tourner la partie Python dans **WSL** (Ubuntu) au lieu de Windows. OmniSim et ASCOM Remote restent
 sous Windows. Pour que WSL les atteigne à l'adresse `127.0.0.1`, activer le réseau « mirrored » de WSL
 (fichier `.wslconfig`, Windows 11 22H2 ou plus récent), sinon utiliser l'adresse IP du PC Windows et
 autoriser les connexions distantes dans OmniSim.
@@ -52,7 +58,7 @@ autoriser les connexions distantes dans OmniSim.
 3. Lancer les tests contre OmniSim :
 
    ```powershell
-   $env:ALPACA_TEST_SERVER="127.0.0.1:32323"; pytest -q
+   $env:ALPACA_TEST_SERVER="127.0.0.1:32323"; python -m pytest -q
    ```
 
    Les tests marqués `fake_only` dépendent du faux serveur et sont alors sautés.
@@ -70,6 +76,24 @@ Ce faux serveur sert aux tests : la référence reste OmniSim.
 
 Une monture ou une caméra nativement Alpaca (sur le réseau) se pilote directement :
 `Devices(servers=["192.168.1.20:11111"])`, ou `Devices(discover=True)` pour la chercher sur le réseau local.
+
+## Test terrain avec le vrai matériel
+
+```powershell
+python field_test.py
+```
+
+Le script déroule les vérifications une par une (connexion, horloge et lieu de la monture, suivi,
+pointages, guidage, poses, binning, interruption), demande confirmation avant chaque mouvement, et
+enregistre tout dans un dossier `terrain_<date>/` : `rapport.md`, `journal.txt`, `monture.csv`
+(position de la monture chaque seconde) et `images/`.
+
+Options utiles : `--only mount` ou `--only camera`, `--skip-slew` (aucun mouvement de la monture),
+`--exposure 0.1` (poses plus courtes), `--sun-margin 60` (rester plus loin du Soleil).
+
+**Sécurité** : le script refuse toute cible à moins de 45° du Soleil ou à moins de 25° de hauteur,
+mais un pointage ne suit pas une ligne droite. **Bouchon sur le tube pendant tous les mouvements**,
+surtout de jour.
 
 ## Utilisation
 
@@ -120,6 +144,13 @@ Toutes les erreurs héritent de `DeviceError` : `DeviceNotReady` (non connecté,
 
 Les catalogues donnent du **J2000**, la plupart des montures travaillent en **JNow** (écart supérieur à
 0,3° aujourd'hui). `slew_to` et `sync` exigent donc le repère (`Epoch`) et convertissent si besoin.
+La conversion (précession, nutation, aberration) est écrite en Python pur ; elle reste à moins de
+2 secondes d'arc d'astropy (vérifié par `tests/test_coords_fits.py`).
+
+### Fichiers FITS
+
+`expose` écrit des FITS standards, lisibles par astropy, DS9, SIRIL ou ASTAP. Pour les relire sans
+astropy : `data, header = read_fits(chemin)`.
 `state()` renvoie le repère de la monture, ou celui demandé avec `state(epoch=Epoch.J2000)`.
 
 ### Unités du suivi personnalisé

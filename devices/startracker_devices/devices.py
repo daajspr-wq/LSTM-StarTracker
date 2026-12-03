@@ -26,9 +26,8 @@ from alpaca.camera import CameraStates
 from alpaca.telescope import (DriveRates, EquatorialCoordinateType, GuideDirections,
                               PierSide as _AlpacaPierSide, Telescope as _AlpacaTelescope,
                               TelescopeAxes)
-from astropy.io import fits
-
 from . import coords
+from .fitsfile import _card, write_fits
 from .errors import (DeviceInternalError, DeviceNotFound, DeviceNotReady, DeviceTimeout,
                      DeviceUnavailable, InvalidParameter, NotSupported, OperationAborted,
                      DeviceError, translate)
@@ -399,6 +398,11 @@ class Camera(_Device):
         out = Path(output_dir)
         if not out.is_dir():
             raise InvalidParameter(f"dossier de sortie inexistant : {out}")
+        for k, v in (extra_header or {}).items():          # vérifié AVANT la pose, pas après
+            try:
+                _card(k, *(v if isinstance(v, tuple) else (v,)))
+            except ValueError as e:
+                raise InvalidParameter(f"extra_header : {e}") from e
         c = self._c
         with translate():
             emin = float(_opt(lambda: c.ExposureMin, 0.0))
@@ -433,7 +437,7 @@ class Camera(_Device):
             data = self._download()
             temp = _opt(lambda: float(c.CCDTemperature))
             real_start = _parse_alpaca_time(_opt(lambda: c.LastExposureStartTime)) or start
-            hdr = fits.Header()
+            hdr: dict = {}
             hdr["EXPTIME"] = (float(_opt(lambda: c.LastExposureDuration, exposure_s)), "[s] exposure time")
             hdr["DATE-OBS"] = (real_start.strftime("%Y-%m-%dT%H:%M:%S.%f"), "UTC start of exposure")
             hdr["IMAGETYP"] = "Light Frame" if light else "Dark Frame"
@@ -452,9 +456,10 @@ class Camera(_Device):
 
         stem = filename_stem or "img_" + start.strftime("%Y%m%dT%H%M%S_%f")
         path = (out / f"{stem}.fits").resolve()
-        if path.exists():
-            raise InvalidParameter(f"le fichier existe déjà : {path}")
-        fits.PrimaryHDU(data=data, header=hdr).writeto(path)
+        try:
+            write_fits(path, data, hdr)
+        except FileExistsError as e:
+            raise InvalidParameter(f"le fichier existe déjà : {path}") from e
         height, width = data.shape[-2], data.shape[-1]
         return ExposureResult(fits_path=path, width_px=width, height_px=height,
                               start_time=real_start, exposure_s=exposure_s, temperature_c=temp)

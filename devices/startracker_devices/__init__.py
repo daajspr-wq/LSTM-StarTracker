@@ -7,17 +7,18 @@
         mount.connect()
         mount.unpark()
         mount.set_tracking(TrackingMode.SIDEREAL)
-        mount.slew_to(5.588, -5.39, Epoch.J2000)      # M42
+        mount.slew_to(9.9259, 69.0653, Epoch.J2000)   # M81
 """
 from .coords import convert as convert_coordinates
 from .devices import Camera, Devices, Mount
+from .fitsfile import read_fits, write_fits
 from .errors import (DeviceError, DeviceInternalError, DeviceNotFound, DeviceNotReady, DeviceTimeout,
                      DeviceUnavailable, InvalidParameter, NotSupported, OperationAborted)
 from .types import (Axis, CameraInfo, CameraStatus, Coordinates, DeviceInfo, DeviceKind, Epoch,
                     ExposureResult, GuideDirection, MountInfo, MountState, PierSide, TrackingMode)
 
 __all__ = [
-    "Devices", "Mount", "Camera", "convert_coordinates",
+    "Devices", "Mount", "Camera", "convert_coordinates", "read_fits", "write_fits",
     "Axis", "CameraInfo", "CameraStatus", "Coordinates", "DeviceInfo", "DeviceKind", "Epoch",
     "ExposureResult", "GuideDirection", "MountInfo", "MountState", "PierSide", "TrackingMode",
     "DeviceError", "DeviceInternalError", "DeviceNotFound", "DeviceNotReady", "DeviceTimeout",
