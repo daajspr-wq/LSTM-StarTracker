@@ -221,3 +221,10 @@ __marimo__/
 
 # Stubs gRPC générés par python/generate.py
 python/generated/
+
+# Data masters (dark, flat, bias)
+data/master/
+
+# Données et artefacts d'entraînement
+data/synth/
+*.pt
