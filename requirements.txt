@@ -1,0 +1,16 @@
+# Guiding pipeline (src/guiding/) and tests. Hardware layer: see devices/requirements.txt
+numpy>=1.24
+scipy>=1.10
+torch>=2.4
+astropy>=5.0
+opencv-python>=4.8
+matplotlib>=3.7
+pytest>=7
+# Backend server (src/guiding/pipeline/backend.py)
+fastapi>=0.110
+uvicorn[standard]>=0.29
+httpx>=0.27            # tests of the backend routes
+# Frontend (star_tracker_frontend.py)
+PySide6>=6.6
+pyqtgraph>=0.13
+websocket-client>=1.7
