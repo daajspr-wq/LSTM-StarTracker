@@ -29,9 +29,46 @@ Trois points du contrat qui cassent le frontend s'ils sont oubliés :
    par ce facteur.
 
 `image_url_for_frontend` écrit le fichier sur disque et renvoie `image_url` (variante acceptée
-par le frontend, plus légère en JSON). Le reste des champs (`stars`, `error`, `prediction`,
-`command`, ...) est calculé par la boucle de guidage ; tout nombre numpy doit être converti
-(`float()`, `.tolist()`) avant `json.dumps`.
+par le frontend, plus légère en JSON).
+
+## `frontend_message(status, image=None, ...)` — statut d'imagerie -> message du contrat
+
+```python
+from frontend_message import frontend_message, to_json, missing_contract_fields
+
+message = frontend_message(pipe.step(frame), frame)   # prêt pour websocket.send_json
+```
+
+| Champ produit | Source |
+|---|---|
+| `iteration` | `status["frame"]` |
+| `timestamp` | `status["t_start_unix"]` (début de pose), sinon `time.time()` |
+| `image` (+ `width`, `height`, `scale`) | la trame, via `image_for_frontend` |
+| `stars` | `status["stars"]`, réduit à `{x, y}` (tout ce que le frontend lit) |
+| `guide_star` / `target` / `error` | `reference_star` / `target` / `error_px` |
+| `loop_time_ms` | `status["timing_ms"]["total"]` |
+| `health` | feu tricolore (hors contrat, ignoré du frontend) |
+
+Volontairement **absents** de ce module, parce qu'ils ne sont pas de la partie imaging :
+`prediction`, `lstm_loss`, `command`. Le contrat les lit comme « pas de donnée » : le graphe
+correspondant reste vide et l'image s'affiche quand même — c'est le mode « afficher les images
+en boucle sans guider ». Ils se rajoutent par `extra=` le jour où la partie LSTM les fournit :
+
+```python
+frontend_message(status, frame, extra={"prediction": {"x": 321.1, "y": 239.3},
+                                      "lstm_loss": 0.0123,
+                                      "command": {"ra": -1.8, "dec": 1.1}})
+```
+
+`missing_contract_fields(message)` liste ce qui manque : sur la partie imaging seule, on attend
+exactement `["prediction", "command", "lstm_loss"]`. Si cette liste s'allonge, c'est que
+quelque chose de nôtre a disparu.
+
+## Tests
+
+```bash
+python -m pytest tests/test_frontend_image.py tests/test_imaging_pipeline.py    # 13 + 15
+```
 
 ## Mesures sur une pose 1936 x 1096, 12 bits
 
@@ -46,5 +83,5 @@ par le frontend, plus légère en JSON). Le reste des champs (`stars`, `error`, 
 ## Tests
 
 ```bash
-python -m pytest tests/test_frontend_image.py     # 13 tests
+python -m pytest tests/test_frontend_image.py tests/test_imaging_pipeline.py    # 13 + 15
 ```
