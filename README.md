@@ -9,7 +9,8 @@ Application de suivi astronomique : elle pilote une monture et une caméra pour 
 | [`devices/`](devices/README.md) | Connexion à la monture et à la caméra (ASCOM Alpaca, Python) |
 | [`src/guiding/preprocessing/`](src/guiding/preprocessing/) | Détection d'étoiles, appariement, image de référence (calibration dark/flat/bias) |
 | [`src/guiding/lstm/`](src/guiding/lstm/README.md) | Modèle LSTM de dérive : dataset, entraînement, guidage en boucle fermée |
-| `tests/` | Tests unitaires du module de prétraitement |
+| [`src/guiding/backend/`](src/guiding/backend/) | Format des messages poussés au frontend (images caméra -> base64 étalé) |
+| `tests/` | Tests unitaires du prétraitement et du format frontend |
 
 ## Chaîne de traitement
 
