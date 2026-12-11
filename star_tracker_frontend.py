@@ -796,7 +796,8 @@ class DemoBackend(BackendSignals):
 # 5. Small widgets
 # =====================================================================================
 class Lamp(QtWidgets.QWidget):
-    """State light. Hollow ring: nothing yet. Green disc: fine. Red square: problem."""
+    """State light. Hollow ring: nothing yet. Green disc: fine. Orange disc: degraded.
+    Red square: problem."""
 
     def __init__(self, size=12):
         super().__init__()
@@ -812,13 +813,14 @@ class Lamp(QtWidgets.QWidget):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         box = QtCore.QRectF(1.5, 1.5, self.width() - 3, self.height() - 3)
-        if self.kind in ("ok", "error"):
+        if self.kind in ("ok", "warn", "error"):
+            colour = {"ok": GOOD, "warn": ORANGE, "error": CRITICAL}[self.kind]
             painter.setPen(QtCore.Qt.PenStyle.NoPen)
-            painter.setBrush(QtGui.QColor(GOOD if self.kind == "ok" else CRITICAL))
-            if self.kind == "ok":
-                painter.drawEllipse(box)
-            else:
+            painter.setBrush(QtGui.QColor(colour))
+            if self.kind == "error":
                 painter.drawRoundedRect(box, 2, 2)
+            else:
+                painter.drawEllipse(box)
         else:
             painter.setPen(QtGui.QPen(QtGui.QColor(INK_3), 2))
             painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
@@ -1087,9 +1089,12 @@ class MainWindow(QtWidgets.QMainWindow):
         # Status line.
         status_frame, status_row = panel(QtWidgets.QHBoxLayout, (12, 7, 12, 7), 9)
         self.status_lamp, self.status_text = Lamp(), label("", "secondary")
+        self.health_lamp, self.health_text = Lamp(10), label("", "muted")
         self.demo_tag = label("Simulated data", "muted")
         status_row.addWidget(self.status_lamp)
         status_row.addWidget(self.status_text, 1)
+        status_row.addWidget(self.health_lamp)
+        status_row.addWidget(self.health_text)
         status_row.addWidget(self.demo_tag)
         column.addWidget(status_frame)
 
@@ -1565,6 +1570,19 @@ class MainWindow(QtWidgets.QMainWindow):
         info = self.history.add(message)
         if info["target"]:
             self.target = info["target"]
+        if isinstance(message.get("health"), dict):
+            self._show_health(message["health"])
+        if message.get("exposure_s") is not None:
+            try:
+                self.exposure_s = float(message["exposure_s"])
+            except (TypeError, ValueError):
+                pass
+        fault = message.get("fault")
+        if isinstance(fault, str) and fault:
+            # The backend stopped the loop by itself: show why instead of staying on "Guiding".
+            self.guiding = "idle"
+            self.say(f"The backend loop stopped: {fault}", "error")
+            self._update_controls()
         data = message.get("_image_bytes")
         if data is not None:
             array = decode_image(data) if data else None
@@ -1576,6 +1594,24 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.say(f"The image of iteration {info['iteration']} could not be decoded. "
                          '"image" must be a base64 JPEG or PNG.', "error")
         self._invalidate()
+
+    HEALTH_TEXT = {"green": "Imaging OK", "orange": "Imaging degraded", "red": "Imaging fault"}
+
+    def _show_health(self, health):
+        """The traffic light the backend sends with every message ("health", outside the contract)."""
+        level = str(health.get("level", "orange"))
+        reasons = [str(reason) for reason in (health.get("reasons") or [])]
+        self.health_lamp.set_kind({"green": "ok", "orange": "warn", "red": "error"}.get(level, "warn"))
+        text = self.HEALTH_TEXT.get(level, "Imaging degraded")
+        if reasons:
+            text += ": " + reasons[0]
+        self.health_text.setText(text)
+        self.health_text.setToolTip("\n".join(reasons) if reasons else text)
+
+    def _clear_health(self):
+        self.health_lamp.set_kind("idle")
+        self.health_text.setText("")
+        self.health_text.setToolTip("")
 
     def reset_data(self, confirm=True):
         """Erase the graphs, the image and every iteration received."""
@@ -1598,6 +1634,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.frame, self.target = None, None
         self._field, self._image_error_shown, self._table_drawn = 12, False, 0.0
         self._shown_frame.clear()
+        self._clear_health()
         self._invalidate()
 
     def save_image(self, overlay=False, path=None):
