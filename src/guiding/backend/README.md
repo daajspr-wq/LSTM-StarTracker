@@ -64,12 +64,6 @@ frontend_message(status, frame, extra={"prediction": {"x": 321.1, "y": 239.3},
 exactement `["prediction", "command", "lstm_loss"]`. Si cette liste s'allonge, c'est que
 quelque chose de nôtre a disparu.
 
-## Tests
-
-```bash
-python -m pytest tests/test_frontend_image.py tests/test_imaging_pipeline.py    # 13 + 15
-```
-
 ## Mesures sur une pose 1936 x 1096, 12 bits
 
 | Étape | Résultat |
@@ -80,8 +74,42 @@ python -m pytest tests/test_frontend_image.py tests/test_imaging_pipeline.py    
 | JPEG qualité 90 | 629 kB, base64 839 kB, ~98 ms d'encodage |
 | Réduit à 800 px de large | 71 kB, `scale` 0,413 |
 
+## Serveur et boucle d'imagerie
+
+```bash
+pip install -r src/guiding/backend/requirements.txt
+cd src/guiding/backend
+python server.py                                        # 0.0.0.0:8000, caméra ASCOM
+STARTRACKER_CAMERA=simulated python server.py           # sans matériel : caméra simulée
+STARTRACKER_PORT=8111 python server.py                  # autre port
+```
+
+Puis, dans un autre terminal : `python star_tracker_frontend.py --backend http://localhost:8000`.
+
+| Route | Rôle |
+|---|---|
+| `POST /api/connect` | ouvre la caméra → `{"camera": bool, "mount": bool, "mount_required": false}` |
+| `POST /api/guiding/start?exposure=5.0` | **lance la boucle pour ce temps de pose** (seul réglage envoyé par le frontend) |
+| `POST /api/guiding/stop` | arrête la boucle |
+| `WS /ws/guiding` | un message JSON par pose |
+| `GET /api/status` | `{"camera", "mount", "guiding", "mount_required", "exposure_s"}` |
+| `GET /api/guiding/latest` | dernier message, ou `null` |
+
+`start` accepte aussi un corps JSON `{"exposure_s": 5.0}`, et répond 422 si la pose est hors
+des limites de la caméra, 409 si la caméra n'est pas connectée. Un second `start` sans `stop`
+ne lance pas de seconde boucle : il renvoie `{"already_running": true}`.
+
+`imaging_loop.py` : `ImagingLoop.start(exposure_s)` est la seule commande de réglage. La boucle
+tourne dans un fil, publie chaque message (`subscribe(fn)` pour le WebSocket, `latest` pour le
+polling), et s'arrête sur erreur en publiant un dernier message porteur de `fault` — option
+proposée par le contrat, que le frontend ignore aujourd'hui.
+
+`mount_required: false` : cette boucle ne pilote pas la monture, le frontend peut donc
+démarrer même si aucune monture n'est trouvée (il a été modifié pour lire ce champ).
+
 ## Tests
 
 ```bash
-python -m pytest tests/test_frontend_image.py tests/test_imaging_pipeline.py    # 13 + 15
+python -m pytest tests/test_frontend_image.py tests/test_imaging_pipeline.py \
+                tests/test_imaging_loop.py                      # 13 + 15 + 10
 ```

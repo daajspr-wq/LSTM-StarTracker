@@ -1,0 +1,7 @@
+# Backend HTTP/WebSocket de la partie imagerie.
+# La couche matériel a ses propres exigences : voir devices/requirements.txt
+fastapi>=0.110
+uvicorn[standard]>=0.27
+numpy>=1.24
+scipy>=1.10          # detect_stars (ndimage, curve_fit)
+pillow>=10.0         # encodage JPEG des images envoyées

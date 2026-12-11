@@ -94,6 +94,16 @@ REQUEST_TIMEOUT_S = 15.0       # connecting to hardware can be slow
 STREAM_RETRY_DELAY_S = 2.0
 STREAM_MAX_RETRIES = 5
 
+# Exposure time: the one setting the frontend sends to the backend. It is asked when
+# guiding starts and travels as a query parameter on the start route:
+#     POST /api/guiding/start?exposure=5.0
+# A backend that does not know the parameter simply ignores it (the contract says routes
+# may evolve on the backend side), so this stays compatible with a plain skeleton.
+EXPOSURE_S = 1.0               # value shown when the window opens, seconds
+EXPOSURE_RANGE_S = (0.001, 3600.0)
+EXPOSURE_STEP_S = 0.5
+START_PARAM = "exposure"
+
 DEFAULT_SOURCE = "demo"        # "demo" or "backend": what is selected when the window opens
 
 COMMAND_KEYS = ("ra", "dec")   # keys read inside "command"
@@ -495,10 +505,12 @@ class HttpBackend(BackendSignals):
                 self.status.emit(answer)
         self._spawn(work)
 
-    def start_guiding(self, attach_only=False):
+    def start_guiding(self, attach_only=False, exposure_s=None):
         """Open the data stream first (so no iteration is missed), then ask the loop to start.
 
         attach_only=True just listens to a loop that is already running.
+        exposure_s is the exposure time the backend must use for the loop; it travels in the
+        URL (?exposure=5.0) because the contract's POST requests carry an empty body.
         """
         self._halt.clear()
         self._wanted = True
@@ -510,7 +522,10 @@ class HttpBackend(BackendSignals):
                 if self._use_websocket():
                     self._open_socket(session)
                 if not attach_only:
-                    self._request("POST", ENDPOINTS["guiding_start"])
+                    path = ENDPOINTS["guiding_start"]
+                    if exposure_s is not None:
+                        path += f"?{START_PARAM}={float(exposure_s):.3f}"
+                    self._request("POST", path)
             except BackendError as error:
                 if self._alive(session):
                     self.close()
@@ -713,8 +728,9 @@ class DemoBackend(BackendSignals):
     def probe_status(self):
         pass
 
-    def start_guiding(self, attach_only=False):
+    def start_guiding(self, attach_only=False, exposure_s=None):
         self.k = 0
+        self.exposure_s = EXPOSURE_S if exposure_s is None else float(exposure_s)
         self.timer.start()
         self.started.emit()
         self.step()
@@ -994,6 +1010,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.target = None           # last known target position, pixels
         self.camera = None           # None = never asked, True / False = answer of the backend
         self.mount = None
+        self.mount_required = True   # a backend that does not say otherwise needs the mount
+        self.exposure_s = EXPOSURE_S  # exposure time asked to the backend when starting
         self.connecting = False
         self.guiding = "idle"        # "idle", "starting", "running" or "stopping"
         self.span = 60.0             # seconds shown by the graphs, None = whole session
@@ -1040,6 +1058,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.guide_button.setProperty("role", "primary")
         self.guide_button.clicked.connect(self.toggle_guiding)
         bar.addWidget(self.guide_button)
+        bar.addSpacing(4)
+        self.exposure_label = label("Exposure", "secondary")
+        bar.addWidget(self.exposure_label)
+        self.exposure = QtWidgets.QDoubleSpinBox()
+        self.exposure.setDecimals(3)
+        self.exposure.setRange(*EXPOSURE_RANGE_S)
+        self.exposure.setSingleStep(EXPOSURE_STEP_S)
+        self.exposure.setValue(EXPOSURE_S)
+        self.exposure.setSuffix(" s")
+        self.exposure.setFixedWidth(96)
+        self.exposure.setToolTip("Exposure time sent to the backend when the loop starts")
+        bar.addWidget(self.exposure)
         bar.addStretch(1)
         self.reset_button = QtWidgets.QPushButton("Reset data")
         self.reset_button.clicked.connect(lambda: self.reset_data(confirm=True))
@@ -1357,13 +1387,17 @@ class MainWindow(QtWidgets.QMainWindow):
     def _update_controls(self):
         self.camera_device.set_state(self.camera)
         self.mount_device.set_state(self.mount)
-        ready, idle = self.camera is True and self.mount is True, self.guiding == "idle"
+        ready, idle = self.camera is True and (self.mount is True or not self.mount_required), self.guiding == "idle"
         self.connect_button.setEnabled(idle and not self.connecting)
         self.connect_button.setText("Connecting..." if self.connecting else "Reconnect" if ready else "Connect")
         self.guide_button.setEnabled(not self.connecting and self.guiding in ("idle", "running") and (ready or not idle))
-        self.guide_button.setText({"idle": "Start guiding", "starting": "Starting...", "running": "Stop guiding",
+        self.guide_button.setText({ "idle": "Start guiding", "starting": "Starting...", "running": "Stop guiding",
                                    "stopping": "Stopping..."}[self.guiding])
-        self.guide_button.setToolTip("" if ready or not idle else "Connect the camera and the mount first")
+        self.guide_button.setToolTip("" if ready or not idle else
+                                     ("Connect the camera first" if not self.mount_required
+                                      else "Connect the camera and the mount first"))
+        self.exposure.setEnabled(idle and not self.connecting)
+        self.exposure_label.setEnabled(idle and not self.connecting)
         self.guide_button.setProperty("running", "true" if self.guiding == "running" else "false")
         self.guide_button.style().unpolish(self.guide_button)
         self.guide_button.style().polish(self.guide_button)
@@ -1439,10 +1473,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_connected(self, answer):
         self.connecting = False
         self.camera, self.mount = answer.get("camera") is True, answer.get("mount") is True
-        if self.camera and self.mount:
-            self.say("Camera and mount connected. Ready to guide.", "ok")
+        self.mount_required = answer.get("mount_required", True) is not False
+        if self.camera and (self.mount or not self.mount_required):
+            note = "Camera and mount connected. " if self.mount else \
+                "Camera connected (this backend does not need the mount). "
+            self.say(note + "Ready to guide.", "ok")
         else:
-            missing = " and ".join(name for name, ok in (("camera", self.camera), ("mount", self.mount)) if not ok)
+            missing = " and ".join(name for name, ok in (("camera", self.camera), ("mount", self.mount))
+                                   if not ok and not (name == "mount" and not self.mount_required))
             self.say(f"The {missing} did not connect. Check the cable and the power, then press Connect again.", "error")
         self._update_controls()
 
@@ -1458,10 +1496,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def toggle_guiding(self):
         if self.guiding == "idle":
             self.guiding = "starting"
+            self.exposure_s = float(self.exposure.value())
             self.history.break_next = True
-            self.say("Starting the guiding loop...", "busy")
+            self.say(f"Starting the imaging loop at {self.exposure_s:.3f} s per frame...", "busy")
             self._update_controls()
-            self.backend.start_guiding()
+            self.backend.start_guiding(exposure_s=self.exposure_s)
         elif self.guiding == "running":
             self.guiding = "stopping"
             self.say("Stopping the guiding loop...", "busy")
@@ -1471,10 +1510,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_started(self):
         self.guiding = "running"
         if self._polling_notice:
-            self.say("Guiding. websocket-client is not installed, so the data is read by HTTP polling "
-                     "(pip install websocket-client).", "ok")
+            self.say(f"Guiding at {self.exposure_s:.3f} s per frame. websocket-client is not installed, "
+                     "so the data is read by HTTP polling (pip install websocket-client).", "ok")
         else:
-            self.say("Guiding. The graphs update at every loop iteration.", "ok")
+            self.say(f"Guiding at {self.exposure_s:.3f} s per frame. "
+                     "The graphs update at every loop iteration.", "ok")
         self._update_controls()
 
     def _on_stopped(self, warning):
