@@ -228,3 +228,10 @@ data/master/
 # Données et artefacts d'entraînement
 data/synth/
 *.pt
+
+# The trained model IS versioned (the rule *.pt above would hide it)
+!src/guiding/lstm/drift_lstm.pt
+# Outputs of the pipeline tools
+end_to_end_out/
+images_seed*/
+dagger/
