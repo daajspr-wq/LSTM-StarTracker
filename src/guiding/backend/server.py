@@ -1,62 +1,69 @@
-"""server.py - le backend HTTP/WebSocket du contrat frontend, pour la partie imagerie.
+"""server.py - le backend matériel du contrat frontend (caméra réelle + pipeline LSTM).
 
-    pip install fastapi "uvicorn[standard]"
+    pip install -r src/guiding/backend/requirements.txt
     cd src/guiding/backend
-    python server.py                        # écoute sur 0.0.0.0:8000
-    python star_tracker_frontend.py --backend http://localhost:8000
+    python server.py                              # caméra ASCOM, port 8000
+    STARTRACKER_CAMERA=simulated python server.py # même serveur, poses simulées
 
 Routes (identiques au contrat « Star tracker - backend to frontend interface.md ») :
 
-    POST /api/connect                     ouvre la caméra -> {"camera": bool, "mount": bool}
-    POST /api/guiding/start?exposure=5.0  lance la boucle d'imagerie pour ce temps de pose
+    POST /api/connect                     ouvre la caméra (et la monture si elle existe)
+    POST /api/guiding/start?exposure=5.0  lance la boucle pour ce temps de pose
     POST /api/guiding/stop                arrête la boucle
     WS   /ws/guiding                      un message JSON par pose
-    GET  /api/status                      {"camera", "mount", "guiding"}
+    GET  /api/status                      {"camera", "mount", "guiding", ...}
     GET  /api/guiding/latest              dernier message, ou null
 
-Différence avec le squelette du contrat : `start` prend le **temps de pose**. C'est le seul
-réglage que la partie imagerie a besoin de recevoir, et le contrat laisse explicitement les
-routes évoluer si le backend en a besoin. Le temps de pose arrive en paramètre d'URL
-(`?exposure=5.0`), et un corps JSON `{"exposure_s": 5.0}` est accepté aussi.
+Le message est construit par `pipeline/frontend_adapter.to_frontend` (prediction, command,
+lstm_loss compris) ; ce serveur ajoute `health` (feu tricolore) et `exposure_s`.
 
-Le montage n'est pas piloté ici : `mount` vaut true seulement si une monture est réellement
-trouvée, et `mount_required` est faux pour cette boucle d'imagerie, ce qui autorise le
-frontend à démarrer sans monture.
+Réglages par variables d'environnement, tous facultatifs :
+
+    STARTRACKER_CAMERA       devices (défaut) | simulated
+    STARTRACKER_CONTROLLER   lstm (défaut) | lstm_adapt | p | none
+    STARTRACKER_PLATE_SCALE  arcsec/px (défaut 1.1) : sert à convertir la correction en arcsec
+    STARTRACKER_WORM_PERIOD  période du ver sans fin, s (défaut 600) : entrée du LSTM
+    STARTRACKER_LATENCY      trames entre pose et correction appliquée (défaut 1)
+    STARTRACKER_IMAGE_EVERY  envoyer l'image tous les N messages (0 = jamais)
+    STARTRACKER_IMAGE_SCALE  réduire l'image avant envoi (0.5 = moitié, coordonnées suivies)
+    STARTRACKER_CAMERA_ANGLE angle caméra/monture en degrés (None = non calibré)
+    STARTRACKER_ASCOM        serveur ASCOM « hôte:port » (défaut : découverte locale)
+    STARTRACKER_PORT/HOST    port et interface d'écoute (8000 / 0.0.0.0)
 """
 from __future__ import annotations
 
 import asyncio
 import os
-import sys
 import threading
 from contextlib import asynccontextmanager
 
-import _paths  # noqa: F401  (preprocessing/ et backend/ sur sys.path)
+import _bootstrap  # noqa: F401  (preprocessing/, lstm/ et pipeline/ sur sys.path)
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
+import devices_bridge
 from imaging_loop import (DEFAULT_EXPOSURE_S, BadExposure, CameraUnavailable, ImagingLoop,
                           make_camera)
 
-
-@asynccontextmanager
-async def lifespan(application):
-    """Retient la boucle asyncio (pour diffuser depuis le fil de la boucle) et arrête tout."""
-    global _asyncio_loop
-    _asyncio_loop = asyncio.get_running_loop()
-    try:
-        yield
-    finally:
-        if _loop is not None:
-            _loop.stop(timeout_s=5.0)
-
-
-app = FastAPI(title="Star tracker - imaging backend", version="1.0", lifespan=lifespan)
+CFG = {
+    "camera": os.environ.get("STARTRACKER_CAMERA", "devices").lower(),
+    "controller": os.environ.get("STARTRACKER_CONTROLLER", "lstm").lower(),
+    "plate_scale": float(os.environ.get("STARTRACKER_PLATE_SCALE", "1.1")),
+    "worm_period_s": float(os.environ.get("STARTRACKER_WORM_PERIOD", "600")),
+    "latency": int(os.environ.get("STARTRACKER_LATENCY", "1")),
+    "image_every": int(os.environ.get("STARTRACKER_IMAGE_EVERY", "1")),
+    "image_scale": float(os.environ.get("STARTRACKER_IMAGE_SCALE", "1.0")),
+    "camera_angle_deg": (float(os.environ["STARTRACKER_CAMERA_ANGLE"])
+                         if os.environ.get("STARTRACKER_CAMERA_ANGLE") else None),
+    "ascom": os.environ.get("STARTRACKER_ASCOM") or None,
+}
 
 state = {"camera": False, "mount": False, "guiding": False, "mount_required": False}
 clients: set[WebSocket] = set()
 _loop: ImagingLoop | None = None
+_mount = None
+_mount_devices = None
 _loop_guard = threading.Lock()
 _asyncio_loop: asyncio.AbstractEventLoop | None = None
 
@@ -75,7 +82,16 @@ def get_loop() -> ImagingLoop:
     global _loop
     with _loop_guard:
         if _loop is None:
-            _loop = ImagingLoop(make_camera())
+            _loop = ImagingLoop(
+                make_camera(CFG["camera"], server=CFG["ascom"]),
+                controller=CFG["controller"],
+                plate_scale=CFG["plate_scale"],
+                worm_period_s=CFG["worm_period_s"],
+                latency=CFG["latency"],
+                camera_angle_deg=CFG["camera_angle_deg"],
+                image_every=CFG["image_every"],
+                image_scale=CFG["image_scale"],
+                on_fault=lambda text: state.update(guiding=False))
             _loop.subscribe(_broadcast_from_thread)
         return _loop
 
@@ -98,15 +114,31 @@ async def _broadcast(message):
         clients.discard(websocket)
 
 
+@asynccontextmanager
+async def lifespan(application):
+    """Retient la boucle asyncio (pour diffuser depuis le fil) et arrête tout proprement."""
+    global _asyncio_loop
+    _asyncio_loop = asyncio.get_running_loop()
+    try:
+        yield
+    finally:
+        if _loop is not None:
+            _loop.stop(timeout_s=5.0)
+        _close_mount()
+
+
+app = FastAPI(title="Star tracker - imaging backend", version="2.0", lifespan=lifespan)
+
+
 # ======================================================================================
 # Routes
 # ======================================================================================
 @app.post("/api/connect")
 def connect():
-    """Ouvre la caméra. Répond toujours 200 : un appareil en échec vaut false."""
+    """Ouvre la caméra (et la monture si elle répond). Répond toujours 200."""
+    global _mount, _mount_devices
     loop = get_loop()
-    camera_ok = False
-    detail = None
+    camera_ok, detail = False, None
     try:
         camera_ok = bool(loop.connect_camera())
     except CameraUnavailable as error:
@@ -114,29 +146,21 @@ def connect():
     except Exception as error:                 # noqa: BLE001 - le frontend veut un booléen
         detail = f"caméra : {error}"
     state["camera"] = camera_ok
-    state["mount"] = _mount_present()
-    answer = {"camera": camera_ok, "mount": state["mount"],
-              "mount_required": False, "exposure_s": _default_exposure(loop)}
+
+    if _mount is None:
+        _mount, _mount_devices = devices_bridge.connect_mount(
+            [CFG["ascom"]] if CFG["ascom"] else None)
+    state["mount"] = _mount is not None
+    if not state["mount"] and not detail:
+        detail = ("monture non trouvée : la boucle d'imagerie fonctionne sans elle "
+                  "(mount_required = false)")
+
+    answer = {"camera": camera_ok, "mount": state["mount"], "mount_required": False,
+              "controller": loop.controller_name(),
+              "exposure_s": _default_exposure(loop)}
     if detail:
         answer["detail"] = detail
     return answer
-
-
-def _mount_present() -> bool:
-    """Monture trouvée sur les serveurs ASCOM, sans en dépendre.
-
-    La boucle d'imagerie n'en a pas besoin ; ce booléen n'informe que l'interface.
-    """
-    try:
-        repo = os.path.dirname(os.path.dirname(os.path.dirname(_paths.BACKEND_DIR)))
-        devices_dir = os.path.join(repo, "devices")
-        if devices_dir not in sys.path:
-            sys.path.insert(0, devices_dir)
-        from startracker_devices import DeviceKind, Devices
-        with Devices() as devices:
-            return bool(devices.list_devices(DeviceKind.MOUNT))
-    except Exception:
-        return False
 
 
 def _default_exposure(loop) -> float:
@@ -144,10 +168,25 @@ def _default_exposure(loop) -> float:
     return min(max(DEFAULT_EXPOSURE_S, low), high)
 
 
+def _close_mount():
+    global _mount, _mount_devices
+    try:
+        if _mount is not None:
+            _mount.disconnect()
+    except Exception:
+        pass
+    try:
+        if _mount_devices is not None:
+            _mount_devices.close()
+    except Exception:
+        pass
+    _mount, _mount_devices = None, None
+
+
 @app.post("/api/guiding/start")
 def start(exposure: float | None = Query(default=None, description="temps de pose en s"),
           body: StartBody | None = None):
-    """Lance la boucle d'imagerie. Seul paramètre : le temps de pose.
+    """Lance la boucle. Seul paramètre : le temps de pose.
 
     Répond immédiatement, la boucle tourne en tâche de fond. Deuxième appel sans arrêt :
     renvoie l'état courant sans lancer une seconde boucle (comme l'exige le contrat).
@@ -166,6 +205,9 @@ def start(exposure: float | None = Query(default=None, description="temps de pos
         raise HTTPException(status_code=422, detail=str(error)) from error
     except CameraUnavailable as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    except Exception as error:                 # torch absent, checkpoint illisible, ...
+        raise HTTPException(status_code=500,
+                            detail=f"pipeline indisponible : {error}") from error
     state["guiding"] = True
     return answer
 
@@ -185,6 +227,7 @@ def status():
             "mount": state["mount"],
             "guiding": bool(loop.running) if loop is not None else False,
             "mount_required": False,
+            "controller": loop.controller_name() if loop is not None else CFG["controller"],
             "exposure_s": loop.exposure_s if loop is not None else None}
 
 
@@ -200,7 +243,7 @@ async def stream(websocket: WebSocket):
     clients.add(websocket)
     try:
         if _loop is not None and _loop.latest is not None:
-            await websocket.send_json(_loop.latest)      # on lui donne l'état courant
+            await websocket.send_json(_loop.latest)      # état courant
         while True:
             await websocket.receive_text()               # le frontend n'écrit jamais
     except WebSocketDisconnect:
@@ -214,7 +257,7 @@ def main():                                            # pragma: no cover - lanc
     port = int(os.environ.get("STARTRACKER_PORT", "8000"))
     host = os.environ.get("STARTRACKER_HOST", "0.0.0.0")
     print(f"Star tracker imaging backend -> http://{host}:{port}  "
-          f"(caméra : {os.environ.get('STARTRACKER_CAMERA', 'devices')})")
+          f"(caméra {CFG['camera']}, contrôleur {CFG['controller']})")
     uvicorn.run(app, host=host, port=port, log_level="info")
 
 

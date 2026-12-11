@@ -45,6 +45,26 @@ STATUS_FIELDS = ("frame", "t", "state", "message", "error_px", "error_arcsec",
 STATES = ("reference", "warming_up", "guiding", "no_measurement", "lost")
 
 
+def _reject_spurious(stars, noise):
+    """Drops detections that cannot be stars. (Moved here from the imaging layer.)
+
+    detect_stars thresholds at `nsigma * noise`. On a perfectly flat frame (noise zero:
+    closed shutter, a constant image, a master dark) that threshold is 0, every pixel
+    becomes a local maximum and the Gaussian fit returns "stars" of amplitude zero. A
+    non-positive amplitude means there is no peak, so it is not a star.
+    """
+    if not noise or noise <= 0:
+        return []
+    kept = []
+    for star in stars:
+        if float(star.get("amp", 0.0)) <= 0.0:
+            continue
+        if not math.isfinite(float(star.get("fwhm", math.nan))):
+            continue
+        kept.append(star)
+    return kept
+
+
 # ======================================================================================
 # Reference star and matching against frame 0 (with the repo's functions)
 # ======================================================================================
@@ -189,6 +209,7 @@ class GuidingPipeline:
         t1 = time.perf_counter(); tm["calibration"] = 1000 * (t1 - t_start)
 
         stars, _, noise = star_detection.detect_stars(img, **self.detect_kwargs)
+        stars = _reject_spurious(stars, noise)
         t2 = time.perf_counter(); tm["detection"] = 1000 * (t2 - t1)
 
         e, n_matched, state, msg = None, 0, None, ""

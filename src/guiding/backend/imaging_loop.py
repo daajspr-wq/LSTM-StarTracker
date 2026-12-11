@@ -1,30 +1,32 @@
-"""imaging_loop.py - la boucle d'imagerie : une pose -> un message frontend, en continu.
+"""imaging_loop.py - la boucle du backend matériel : une pose -> un message frontend.
 
-C'est la fonction que le frontend déclenche, avec le seul réglage qu'il possède : le temps
-d'exposition.
+Le seul réglage que le frontend envoie est le temps de pose ; tout le reste vient du
+pipeline de la branche mainLSTM, réutilisé tel quel.
 
-    loop = ImagingLoop(camera)         # DevicesCamera() en vrai, SimulatedCamera() en dev
-    loop.connect_camera()              # bouton Connect du frontend
-    loop.start(5.0)                    # POST /api/guiding/start?exposure=5.0
-    loop.latest                        # dernier message, pour GET /api/guiding/latest
-    loop.stop()                        # POST /api/guiding/stop
+    loop = ImagingLoop(camera)          # DevicesCamera() en vrai, SimulatedCamera() en dev
+    loop.connect_camera()               # bouton Connect
+    loop.start(5.0)                     # POST /api/guiding/start?exposure=5.0
+    loop.stop()                         # POST /api/guiding/stop
 
-Ce que fait la boucle, une fois par pose :
+Une itération :
 
-    camera.expose(exposure_s) -> FITS -> frame_io -> ImagingPipeline.step -> frontend_message
-                                                                                    |
-                                                                    status["measurement"] (prédiction)
-                                                                    + subscribers (WebSocket)
+    camera.expose(exposure_s) -> FITS (sur disque, relu tout de suite)
+        -> frame_io.CameraFrame (image + DATE-OBS + XBINNING + XPIXSZ)
+        -> GuidingPipeline.step(image)         calibration, détection, appariement, LSTM
+        -> frontend_adapter.to_frontend(...)   message du contrat (image, étoiles, erreur,
+                                               prediction, command, lstm_loss)
+        -> + health (feu tricolore) + exposure_s
+        -> WebSocket /ws/guiding et GET /api/guiding/latest
 
-Rien n'est décidé ici sur le guidage : aucune correction, aucun modèle. La boucle produit
-des mesures et des images, et s'arrête sur demande.
+Il n'y a ici aucune logique de guidage : elle reste dans pipeline/ et lstm/. Ce module
+n'ajoute que ce que le pipeline ne peut pas savoir : la caméra réelle, le temps de pose,
+l'horodatage de pose et le feu tricolore.
 """
 from __future__ import annotations
 
 import datetime as dt
 import os
 import queue
-import sys
 import tempfile
 import threading
 import time
@@ -32,10 +34,11 @@ from pathlib import Path
 
 import numpy as np
 
-import _paths  # noqa: F401  (preprocessing/ et backend/ sur sys.path)
-from frontend_message import frontend_message
+import _bootstrap  # noqa: F401  (preprocessing/, lstm/ et pipeline/ sur sys.path)
 from frame_io import CameraFrame, frame_from_exposure, frame_from_fits
-from imaging_pipeline import ImagingPipeline
+from frontend_adapter import to_frontend
+from guiding_pipeline import GuidingPipeline
+from health import from_status as health_from_status
 
 EXPOSURE_MIN_S = 0.001
 EXPOSURE_MAX_S = 3600.0
@@ -55,11 +58,11 @@ class BadExposure(ValueError):
 # Sources d'images
 # ======================================================================================
 class SimulatedCamera:
-    """Caméra simulée, pour développer sans matériel ni OmniSim.
+    """Caméra simulée simple : dérive linéaire du champ, pour les tests et le dev.
 
     Écrit un vrai FITS dans `spool` puis le relit par `frame_io` : la chaîne exercée est
-    celle du terrain, pas un raccourci. Le champ dérive de `drift_px` par pose, comme une
-    monture mal réglée, ce qui donne des messages réalistes au frontend.
+    celle du terrain. Pour une nuit simulée complète (erreur périodique du ver, turbulence,
+    jeu mécanique), utiliser `pipeline/backend.py`, qui branche le simulateur d'entraînement.
     """
 
     def __init__(self, shape=(480, 640), n_stars=26, drift_px=(0.55, -0.28), seed=11,
@@ -76,6 +79,8 @@ class SimulatedCamera:
         self.truth[0] = (nx / 2 + 6.0, ny / 2 - 4.0)          # étoile nette près du centre
         self.flux = self.rng.uniform(600, 5000, self.n_stars)
         self.flux[0] = 6000.0
+        self.applied = np.zeros(2)          # corrections que « la monture » a exécutées
+        self.pending = np.zeros(2)          # reçue à la trame k, exécutée à la trame k+1
         self.connected = False
         self.count = 0
 
@@ -83,15 +88,30 @@ class SimulatedCamera:
         self.connected = True
         return True
 
+    def apply_correction(self, correction_px):
+        """Simule la monture avec un retard d'une trame, comme le vrai matériel.
+
+        La correction calculée sur la trame k n'est donc visible qu'à la trame k+1, ce que
+        le guidage suppose (`interfaces.latency = 1`). Sans ce retard, le LSTM prédit un
+        futur qui n'est pas celui qu'il observe et la boucle se stabilise de travers.
+        Une vraie monture le fait par impulsions (`pulse_guide`, via devices/).
+        """
+        self.pending = self.pending + np.asarray(correction_px, float)
+
     def exposure_limits(self):
         return EXPOSURE_MIN_S, EXPOSURE_MAX_S
+
+    def is_simulated(self) -> bool:
+        return True
 
     def expose(self, exposure_s: float) -> CameraFrame:
         if not self.connected:
             raise CameraUnavailable("caméra simulée non connectée")
         n = self.count
         self.count += 1
-        shift = self.drift * n
+        self.applied = self.applied + self.pending      # la correction de k arrive à k+1
+        self.pending = np.zeros(2)
+        shift = self.drift * n - self.applied
         rng = np.random.default_rng(1000 + n)
         img = self.sky + rng.normal(0, self.noise, self.shape)
         yy, xx = np.mgrid[0:self.shape[0], 0:self.shape[1]]
@@ -117,7 +137,7 @@ class SimulatedCamera:
 class DevicesCamera:
     """La vraie caméra, via la couche connectivité du dépôt (ASCOM Alpaca).
 
-    Ne dépend d'`alpyca` qu'au moment de la connexion : la partie imaging reste utilisable
+    N'importe `alpyca` qu'au moment de la connexion : la partie imagerie reste utilisable
     (et testable) sur un poste sans ASCOM.
     """
 
@@ -132,14 +152,9 @@ class DevicesCamera:
         self._limits = (EXPOSURE_MIN_S, EXPOSURE_MAX_S)
 
     def connect(self) -> bool:
-        repo = Path(__file__).resolve().parents[3]
-        devices_dir = str(repo / "devices")
-        if devices_dir not in sys.path:
-            sys.path.insert(0, devices_dir)
-        try:
-            from startracker_devices import DeviceKind, Devices
-        except Exception as error:                    # alpyca absent, ou paquet incomplet
-            raise CameraUnavailable(f"couche connectivité indisponible : {error}") from error
+        from devices_bridge import devices_module
+        module = devices_module()
+        DeviceKind, Devices = module.DeviceKind, module.Devices
         self.spool.mkdir(parents=True, exist_ok=True)
         servers = [self.server] if self.server else None
         self._devices = Devices(servers=servers)
@@ -151,8 +166,10 @@ class DevicesCamera:
         self._camera.connect()
         try:
             info = self._camera.info()
-            self._limits = (max(EXPOSURE_MIN_S, float(getattr(info, "exposure_min", EXPOSURE_MIN_S))),
-                            min(EXPOSURE_MAX_S, float(getattr(info, "exposure_max", EXPOSURE_MAX_S))))
+            self._limits = (max(EXPOSURE_MIN_S, float(getattr(info, "exposure_min",
+                                                             EXPOSURE_MIN_S))),
+                            min(EXPOSURE_MAX_S, float(getattr(info, "exposure_max",
+                                                              EXPOSURE_MAX_S))))
         except Exception:
             pass                                      # limites par défaut, on ne bloque pas
         self.connected = True
@@ -160,6 +177,9 @@ class DevicesCamera:
 
     def exposure_limits(self):
         return self._limits
+
+    def is_simulated(self) -> bool:
+        return False
 
     def expose(self, exposure_s: float) -> CameraFrame:
         if not self.connected or self._camera is None:
@@ -196,13 +216,11 @@ def _write_fits(path, image, header):
 
 
 def make_camera(kind=None, **kwargs):
-    """Caméra selon `kind` : "devices" (défaut) ou "simulated".
-
-    `STARTRACKER_CAMERA=simulated` permet de faire tourner tout le backend sans matériel.
-    """
+    """Caméra selon `kind` : "devices" (défaut) ou "simulated" (STARTRACKER_CAMERA)."""
     kind = (kind or os.environ.get("STARTRACKER_CAMERA") or "devices").lower()
     if kind.startswith("sim"):
-        return SimulatedCamera(**kwargs)
+        return SimulatedCamera(**{k: v for k, v in kwargs.items()
+                                  if k in ("shape", "n_stars", "drift_px", "seed", "spool")})
     return DevicesCamera(**{k: v for k, v in kwargs.items()
                             if k in ("server", "device_id", "spool", "extra_header")})
 
@@ -213,22 +231,33 @@ def make_camera(kind=None, **kwargs):
 class ImagingLoop:
     """Une pose à la fois, dans un fil dédié. `start(exposure_s)` est le seul réglage.
 
-    start(exposure_s) : démarre si ce n'est pas déjà en cours (un second start ne lance pas
-                        une seconde boucle), valide le temps de pose, renvoie l'état.
-    stop()            : arrête et attend la fin de la pose en cours.
-    latest            : dernier message envoyé, pour le mode polling du frontend.
-    subscribe(fn)     : appelée depuis le fil de la boucle à chaque message ; renvoie la
-                        fonction de désabonnement. Le serveur s'en sert pour les WebSockets.
+    controller : "lstm" (défaut), "lstm_adapt", "p" (proportionnel) ou "none" (mesure seule).
+    image_every : envoyer l'image tous les N messages (0 = jamais).
+    image_scale : réduire l'image (les coordonnées suivent, cf. frontend_adapter).
     """
 
-    def __init__(self, camera, pipeline=None, *, quality=90, max_width=None, max_stars=None,
-                 image_every=1, on_fault=None):
+    def __init__(self, camera, controller="lstm", *, plate_scale=1.1, latency=1,
+                 worm_period_s=600.0, lost_px=200.0, ckpt=None, camera_angle_deg=None,
+                 flip=False, image_every=1, image_scale=1.0, max_stars=None,
+                 frame_budget_ms=333.3, pipeline=None, on_fault=None):
         self.camera = camera
-        self.pipeline = pipeline if pipeline is not None else ImagingPipeline()
-        self.quality, self.max_width, self.max_stars = quality, max_width, max_stars
-        self.image_every = max(1, int(image_every))
+        self.controller_kind = controller
+        self.plate_scale, self.camera_angle_deg, self.flip = plate_scale, camera_angle_deg, flip
+        self.image_every = max(0, int(image_every))
+        self.image_scale = float(image_scale)
+        self.max_stars = max_stars
+        self.frame_budget_ms = frame_budget_ms
         self.on_fault = on_fault
+        self._pipeline_kwargs = dict(controller=controller, plate_scale=plate_scale,
+                                     latency=latency, worm_period_s=worm_period_s,
+                                     lost_px=lost_px)
+        if ckpt is not None:
+            self._pipeline_kwargs["ckpt"] = ckpt
+        if max_stars is not None:
+            self._pipeline_kwargs["max_stars_in_status"] = max_stars
+        self.pipeline = pipeline
         self.latest = None
+        self.last_status = None
         self.last_error = None
         self.exposure_s = None
         self.frames = 0
@@ -237,6 +266,7 @@ class ImagingLoop:
         self._lock = threading.Lock()
         self._subscribers = []
         self.history = queue.Queue(maxsize=256)
+        self._lost = 0
 
     # ------------------------------------------------------------------ état
     @property
@@ -258,6 +288,9 @@ class ImagingLoop:
         except Exception:
             return EXPOSURE_MIN_S, EXPOSURE_MAX_S
 
+    def controller_name(self) -> str:
+        return str(getattr(self.pipeline, "controller_kind", self.controller_kind))
+
     def subscribe(self, callback):
         with self._lock:
             self._subscribers.append(callback)
@@ -277,15 +310,20 @@ class ImagingLoop:
             raise CameraUnavailable("caméra non connectée : appeler /api/connect d'abord")
         with self._lock:
             if self.running:                     # second start : on ne relance pas
-                return {"guiding": True, "exposure_s": self.exposure_s, "already_running": True}
+                return {"guiding": True, "exposure_s": self.exposure_s,
+                        "already_running": True}
+            if self.pipeline is None:            # construit au premier démarrage seulement
+                self.pipeline = GuidingPipeline(**self._pipeline_kwargs)
             self._stop.clear()
             self.last_error = None
+            self._lost = 0
             self.exposure_s = exposure
             self.frames = 0
             self._thread = threading.Thread(target=self._run, args=(exposure,),
                                             name="imaging-loop", daemon=True)
             self._thread.start()
-        return {"guiding": True, "exposure_s": exposure, "already_running": False}
+        return {"guiding": True, "exposure_s": exposure, "already_running": False,
+                "controller": self.controller_name()}
 
     def stop(self, timeout_s=10.0) -> dict:
         """Arrête la boucle. Sans effet si elle ne tourne pas (stop appelé deux fois)."""
@@ -300,8 +338,10 @@ class ImagingLoop:
 
     def reset(self):
         """Nouvelle session : la prochaine pose devient la référence."""
-        self.pipeline.reset()
+        if self.pipeline is not None:
+            self.pipeline.reset()
         self.frames = 0
+        self._lost = 0
         self.latest = None
 
     # ------------------------------------------------------------------ intérieur
@@ -318,6 +358,7 @@ class ImagingLoop:
 
     def _run(self, exposure_s):
         while not self._stop.is_set():
+            began = time.perf_counter()
             try:
                 frame = self.camera.expose(exposure_s)
             except Exception as error:
@@ -328,14 +369,28 @@ class ImagingLoop:
             if self._stop.is_set():
                 break
             try:
-                status = self.pipeline.step(frame)
-                message = frontend_message(
-                    status, frame if self.frames % self.image_every == 0 else None,
-                    quality=self.quality, max_width=self.max_width, max_stars=self.max_stars)
+                status = self.pipeline.step(frame.image)
+                self.last_status = status
+                image = (frame.image if self.image_every and
+                         self.frames % self.image_every == 0 else None)
+                message = to_frontend(status, self.frames, image=image,
+                                      image_every=1, image_scale=self.image_scale,
+                                      plate_scale=self.plate_scale,
+                                      camera_angle_deg=self.camera_angle_deg,
+                                      flip=self.flip,
+                                      loop_time_ms=1000 * (time.perf_counter() - began))
+                self._lost = (self._lost + 1 if status.get("state") == "no_measurement"
+                              else 0)
+                message["health"] = health_from_status(status, self.frame_budget_ms,
+                                                       lost_frames=self._lost)
+                message["exposure_s"] = float(exposure_s)          # hors contrat, ignoré
+                message["frame_start_unix"] = frame.start_unix       # début de pose (DATE-OBS)
+                apply = getattr(self.camera, "apply_correction", None)
+                if apply is not None:                  # caméra simulée : monture dans le même objet
+                    apply(status["correction_px"])
             except Exception as error:
                 self._fault(f"traitement de la pose impossible : {error}")
                 return
-            message["exposure_s"] = float(exposure_s)     # info, hors contrat, ignorée du frontend
             self.frames += 1
             self.latest = message
             self._publish(message)
@@ -360,8 +415,8 @@ class ImagingLoop:
     def _fault(self, text):
         """La boucle s'arrête sur erreur : dernier message porteur de `fault`.
 
-        Le contrat n'a pas encore de champ pour ça (il le propose comme option) ; il est
-        ajouté ici, le frontend ignore les champs qu'il ne connaît pas.
+        Le contrat n'a pas encore de champ pour ça (il le propose comme option) ; le
+        frontend l'affiche et repasse en repos.
         """
         self.last_error = text
         message = dict(self.latest or {})

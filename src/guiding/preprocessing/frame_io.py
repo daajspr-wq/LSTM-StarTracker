@@ -9,7 +9,7 @@ d'en-tête dont le reste de la chaîne a besoin.
 
     res = camera.expose(5.0, "data/lights")        # devices/
     frame = frame_from_exposure(res)               # -> CameraFrame
-    status = imaging_pipeline.step(frame)
+    status = pipeline.step(frame.image)            # GuidingPipeline (pipeline/)
 
 Pourquoi pas `preprocessing.load_fits` : il exige astropy, absent des postes et explicitement
 évité côté `devices/` (dépendances compilées bloquées par Smart App Control). Le dépôt a déjà
