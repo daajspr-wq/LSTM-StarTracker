@@ -43,6 +43,7 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnec
 from pydantic import BaseModel
 
 import devices_bridge
+from mount_link import MountLink, MountUnavailable
 from imaging_loop import (DEFAULT_EXPOSURE_S, BadExposure, CameraUnavailable, ImagingLoop,
                           make_camera)
 
@@ -57,11 +58,17 @@ CFG = {
     "camera_angle_deg": (float(os.environ["STARTRACKER_CAMERA_ANGLE"])
                          if os.environ.get("STARTRACKER_CAMERA_ANGLE") else None),
     "ascom": os.environ.get("STARTRACKER_ASCOM") or None,
+    "frames": os.environ.get("STARTRACKER_FRAMES", "real").lower(),
+    "guide_rate": float(os.environ.get("STARTRACKER_GUIDE_RATE", "15.041")),
+    "mount_signs": tuple(float(v) for v in
+                         (os.environ.get("STARTRACKER_MOUNT_SIGNS", "-1,1").split(","))),
 }
 
 state = {"camera": False, "mount": False, "guiding": False, "mount_required": False}
 clients: set[WebSocket] = set()
 _loop: ImagingLoop | None = None
+_loop_key: tuple | None = None
+_camera = None
 _mount = None
 _mount_devices = None
 _loop_guard = threading.Lock()
@@ -77,22 +84,52 @@ class StartBody(BaseModel):
 # ======================================================================================
 # La boucle et sa diffusion vers les WebSockets
 # ======================================================================================
-def get_loop() -> ImagingLoop:
-    """La boucle unique du serveur (créée au premier usage)."""
-    global _loop
+def get_loop(frames: str | None = None, controller: str | None = None) -> ImagingLoop:
+    """La boucle unique du serveur, reconfigurée si la source ou le contrôleur change.
+
+    frames     : "real" (poses de la caméra) ou "simulated" (données fabriquées, matériel
+                 réellement connecté).
+    controller : "lstm" (guidage), "lstm_adapt", "p" (proportionnel) ou "none" (mesure
+                 seule : images + prétraitement, aucune correction — bouton « Loop »).
+    Pendant que la boucle tourne, changer de configuration est refusé.
+    """
+    global _loop, _loop_key
+    wanted_frames = (frames or CFG["frames"] or "real").lower()
+    wanted_frames = "simulated" if wanted_frames.startswith(("sim", "fake")) else "real"
+    wanted_controller = (controller or CFG["controller"] or "lstm").lower()
+    key = (wanted_frames, wanted_controller)
     with _loop_guard:
-        if _loop is None:
-            _loop = ImagingLoop(
-                make_camera(CFG["camera"], server=CFG["ascom"]),
-                controller=CFG["controller"],
-                plate_scale=CFG["plate_scale"],
-                worm_period_s=CFG["worm_period_s"],
-                latency=CFG["latency"],
-                camera_angle_deg=CFG["camera_angle_deg"],
-                image_every=CFG["image_every"],
-                image_scale=CFG["image_scale"],
-                on_fault=lambda text: state.update(guiding=False))
-            _loop.subscribe(_broadcast_from_thread)
+        if _loop is not None and key == _loop_key:
+            return _loop
+        if _loop is not None and _loop.running:
+            raise HTTPException(status_code=409,
+                                detail="arrêter la boucle avant de changer de mode")
+        global _camera
+        if _camera is None:
+            _camera = make_camera(CFG["camera"], frames=wanted_frames, server=CFG["ascom"])
+            if _loop is not None:
+                try:
+                    _camera.connect()
+                    state["camera"] = bool(_camera.connected)
+                except Exception:
+                    state["camera"] = False
+        else:
+            _camera.set_frames_mode(wanted_frames) if hasattr(_camera, "set_frames_mode")                 else None
+        _loop = ImagingLoop(
+            _camera,
+            controller=wanted_controller,
+            plate_scale=CFG["plate_scale"],
+            worm_period_s=CFG["worm_period_s"],
+            latency=CFG["latency"],
+            camera_angle_deg=CFG["camera_angle_deg"],
+            image_every=CFG["image_every"],
+            image_scale=CFG["image_scale"],
+            on_fault=lambda text: state.update(guiding=False))
+        _loop.subscribe(_broadcast_from_thread)
+        if _mount is not None:
+            _mount.enabled = wanted_controller != "none"      # « Loop » : aucune impulsion
+            _loop.mount = _mount if _mount.connected else None
+        _loop_key = key
         return _loop
 
 
@@ -136,7 +173,6 @@ app = FastAPI(title="Star tracker - imaging backend", version="2.0", lifespan=li
 @app.post("/api/connect")
 def connect():
     """Ouvre la caméra (et la monture si elle répond). Répond toujours 200."""
-    global _mount, _mount_devices
     loop = get_loop()
     camera_ok, detail = False, None
     try:
@@ -147,16 +183,28 @@ def connect():
         detail = f"caméra : {error}"
     state["camera"] = camera_ok
 
-    if _mount is None:
-        _mount, _mount_devices = devices_bridge.connect_mount(
-            [CFG["ascom"]] if CFG["ascom"] else None)
-    state["mount"] = _mount is not None
+    global _mount, _mount_devices
+    if _mount is None or not _mount.connected:
+        link = MountLink(servers=[CFG["ascom"]] if CFG["ascom"] else None,
+                         guide_rate_arcsec_s=CFG["guide_rate"],
+                         camera_angle_deg=CFG["camera_angle_deg"],
+                         signs=CFG["mount_signs"], enabled=True)
+        try:
+            link.connect()
+            _mount = link
+        except MountUnavailable as mount_error:
+            _mount = None
+            detail = (detail + " · " if detail else "") + str(mount_error)
+    state["mount"] = bool(_mount is not None and _mount.connected)
+    loop.mount = _mount if state["mount"] else None
+    if _mount is not None:
+        _mount.enabled = (loop.controller_name() != "none")
     if not state["mount"] and not detail:
         detail = ("monture non trouvée : la boucle d'imagerie fonctionne sans elle "
                   "(mount_required = false)")
 
     answer = {"camera": camera_ok, "mount": state["mount"], "mount_required": False,
-              "controller": loop.controller_name(),
+              "controller": loop.controller_name(), "frames": _loop_key[0] if _loop_key else CFG["frames"],
               "exposure_s": _default_exposure(loop)}
     if detail:
         answer["detail"] = detail
@@ -172,7 +220,7 @@ def _close_mount():
     global _mount, _mount_devices
     try:
         if _mount is not None:
-            _mount.disconnect()
+            _mount.close()
     except Exception:
         pass
     try:
@@ -185,13 +233,18 @@ def _close_mount():
 
 @app.post("/api/guiding/start")
 def start(exposure: float | None = Query(default=None, description="temps de pose en s"),
+          frames: str | None = Query(default=None,
+                                     description="real | simulated (données fabriquées)"),
+          controller: str | None = Query(default=None,
+                                         description="lstm | lstm_adapt | p | none (mesure seule)"),
           body: StartBody | None = None):
-    """Lance la boucle. Seul paramètre : le temps de pose.
+    """Lance la boucle. Temps de pose, et éventuellement la source des données.
 
-    Répond immédiatement, la boucle tourne en tâche de fond. Deuxième appel sans arrêt :
-    renvoie l'état courant sans lancer une seconde boucle (comme l'exige le contrat).
+    `frames=simulated` garde la vraie caméra et la vraie monture connectées mais fabrique
+    les poses : c'est le bouton « données simulées » du frontend. Un second start sans
+    arrêt renvoie l'état courant sans lancer une seconde boucle.
     """
-    loop = get_loop()
+    loop = get_loop(frames, controller)
     if not loop.camera_connected:
         raise HTTPException(status_code=409, detail="caméra non connectée")
     value = exposure
@@ -214,8 +267,13 @@ def start(exposure: float | None = Query(default=None, description="temps de pos
 
 @app.post("/api/guiding/stop")
 def stop():
-    """Arrête la boucle. Sans effet si elle ne tourne pas."""
-    answer = get_loop().stop()
+    """Arrête la boucle en cours. Sans effet si elle ne tourne pas.
+
+    Ne passe pas par get_loop() : celui-ci reconfigure la boucle selon les réglages par
+    défaut et refuse de le faire pendant qu'elle tourne (409). Un stop doit toujours aboutir.
+    """
+    loop = _loop
+    answer = loop.stop() if loop is not None else {"guiding": False, "frames": 0}
     state["guiding"] = False
     return answer
 
@@ -228,6 +286,8 @@ def status():
             "guiding": bool(loop.running) if loop is not None else False,
             "mount_required": False,
             "controller": loop.controller_name() if loop is not None else CFG["controller"],
+            "frames": _loop_key[0] if _loop_key else CFG["frames"],
+            "mount_pulses": _mount.sent_count if _mount is not None else 0,
             "exposure_s": loop.exposure_s if loop is not None else None}
 
 

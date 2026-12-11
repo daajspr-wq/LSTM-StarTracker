@@ -103,6 +103,16 @@ EXPOSURE_S = 1.0               # value shown when the window opens, seconds
 EXPOSURE_RANGE_S = (0.001, 3600.0)
 EXPOSURE_STEP_S = 0.5
 START_PARAM = "exposure"
+FRAMES_PARAM = "frames"        # "real" (poses de la caméra) ou "simulated" (données fabriquées)
+CONTROLLER_PARAM = "controller"  # "lstm" (guidage), "none" (images + prétraitement seuls)
+
+# The three buttons of the top bar. label, controller sent to the backend, frames source,
+# wording of the status line while starting.
+MODES = {
+    "real": ("Start guiding", None, None, "Guiding"),
+    "loop": ("Loop", "none", None, "Imaging loop (no correction)"),
+    "fake": ("Fake data", None, "simulated", "Guiding on simulated frames"),
+}
 
 DEFAULT_SOURCE = "demo"        # "demo" or "backend": what is selected when the window opens
 
@@ -505,12 +515,14 @@ class HttpBackend(BackendSignals):
                 self.status.emit(answer)
         self._spawn(work)
 
-    def start_guiding(self, attach_only=False, exposure_s=None):
+    def start_guiding(self, attach_only=False, exposure_s=None, frames=None, controller=None):
         """Open the data stream first (so no iteration is missed), then ask the loop to start.
 
         attach_only=True just listens to a loop that is already running.
         exposure_s is the exposure time the backend must use for the loop; it travels in the
         URL (?exposure=5.0) because the contract's POST requests carry an empty body.
+        frames="simulated" asks a backend to fabricate the frames while keeping the real
+        devices connected (button "Fake data"); it travels the same way (?frames=simulated).
         """
         self._halt.clear()
         self._wanted = True
@@ -523,8 +535,15 @@ class HttpBackend(BackendSignals):
                     self._open_socket(session)
                 if not attach_only:
                     path = ENDPOINTS["guiding_start"]
+                    query = []
                     if exposure_s is not None:
-                        path += f"?{START_PARAM}={float(exposure_s):.3f}"
+                        query.append(f"{START_PARAM}={float(exposure_s):.3f}")
+                    if frames:
+                        query.append(f"{FRAMES_PARAM}={frames}")
+                    if controller:
+                        query.append(f"{CONTROLLER_PARAM}={controller}")
+                    if query:
+                        path += "?" + "&".join(query)
                     self._request("POST", path)
             except BackendError as error:
                 if self._alive(session):
@@ -728,9 +747,10 @@ class DemoBackend(BackendSignals):
     def probe_status(self):
         pass
 
-    def start_guiding(self, attach_only=False, exposure_s=None):
+    def start_guiding(self, attach_only=False, exposure_s=None, frames=None, controller=None):
         self.k = 0
         self.exposure_s = EXPOSURE_S if exposure_s is None else float(exposure_s)
+        self.frames_mode = frames or "real"
         self.timer.start()
         self.started.emit()
         self.step()
@@ -1016,6 +1036,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.exposure_s = EXPOSURE_S  # exposure time asked to the backend when starting
         self.connecting = False
         self.guiding = "idle"        # "idle", "starting", "running" or "stopping"
+        self.mode = "real"           # "real", "loop" or "fake": which button started it
         self.span = 60.0             # seconds shown by the graphs, None = whole session
         self.source = None           # "demo" or "backend"
         self.backend = None
@@ -1060,6 +1081,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.guide_button.setProperty("role", "primary")
         self.guide_button.clicked.connect(self.toggle_guiding)
         bar.addWidget(self.guide_button)
+        self.loop_button = QtWidgets.QPushButton(MODES["loop"][0])
+        self.loop_button.setToolTip("Images and preprocessing results only: no correction sent")
+        self.loop_button.clicked.connect(lambda: self.toggle_guiding("loop"))
+        bar.addWidget(self.loop_button)
+        self.fake_button = QtWidgets.QPushButton(MODES["fake"][0])
+        self.fake_button.setToolTip("Same loop, but the frames are fabricated while the real "
+                                   "camera and mount stay connected")
+        self.fake_button.clicked.connect(lambda: self.toggle_guiding("fake"))
+        bar.addWidget(self.fake_button)
         bar.addSpacing(4)
         self.exposure_label = label("Exposure", "secondary")
         bar.addWidget(self.exposure_label)
@@ -1395,9 +1425,18 @@ class MainWindow(QtWidgets.QMainWindow):
         ready, idle = self.camera is True and (self.mount is True or not self.mount_required), self.guiding == "idle"
         self.connect_button.setEnabled(idle and not self.connecting)
         self.connect_button.setText("Connecting..." if self.connecting else "Reconnect" if ready else "Connect")
-        self.guide_button.setEnabled(not self.connecting and self.guiding in ("idle", "running") and (ready or not idle))
-        self.guide_button.setText({ "idle": "Start guiding", "starting": "Starting...", "running": "Stop guiding",
-                                   "stopping": "Stopping..."}[self.guiding])
+        for button, mode in ((self.guide_button, "real"), (self.loop_button, "loop"),
+                             (self.fake_button, "fake")):
+            active = getattr(self, "mode", "real") == mode
+            running = self.guiding in ("running", "starting", "stopping")
+            button.setEnabled(not self.connecting and (ready or not idle) and (active or idle))
+            if running and active:
+                button.setText({"starting": "Starting...", "running": "Stop",
+                                "stopping": "Stopping..."}[self.guiding])
+            elif running:
+                button.setText(MODES[mode][0])
+            else:
+                button.setText(MODES[mode][0])
         self.guide_button.setToolTip("" if ready or not idle else
                                      ("Connect the camera first" if not self.mount_required
                                       else "Connect the camera and the mount first"))
@@ -1498,17 +1537,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self.say(text, "error")
         self._update_controls()
 
-    def toggle_guiding(self):
+    def toggle_guiding(self, mode="real"):
+        """Start (or stop) one of the three loops: real, loop (measure only) or fake frames."""
+        mode = mode if isinstance(mode, str) and mode in MODES else "real"   # clicked(bool)
         if self.guiding == "idle":
+            self.mode = mode
             self.guiding = "starting"
             self.exposure_s = float(self.exposure.value())
+            self.frames_mode = MODES[mode][2] or "real"
             self.history.break_next = True
-            self.say(f"Starting the imaging loop at {self.exposure_s:.3f} s per frame...", "busy")
+            label, controller, frames, wording = MODES[mode]
+            self.say(f"{wording} at {self.exposure_s:.3f} s per frame...", "busy")
             self._update_controls()
-            self.backend.start_guiding(exposure_s=self.exposure_s)
+            self.backend.start_guiding(exposure_s=self.exposure_s, frames=frames,
+                                       controller=controller)
         elif self.guiding == "running":
             self.guiding = "stopping"
-            self.say("Stopping the guiding loop...", "busy")
+            self.say("Stopping the loop...", "busy")
             self._update_controls()
             self.backend.stop_guiding()
 

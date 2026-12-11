@@ -141,15 +141,23 @@ class DevicesCamera:
     (et testable) sur un poste sans ASCOM.
     """
 
-    def __init__(self, server=None, device_id=None, spool=DEFAULT_SPOOL, extra_header=None):
+    def __init__(self, server=None, device_id=None, spool=DEFAULT_SPOOL, extra_header=None,
+                 frames="real"):
         self.server = server
         self.device_id = device_id
         self.spool = Path(spool)
         self.extra_header = dict(extra_header or {})
+        self.frames_mode = "simulated" if str(frames).lower().startswith(("sim", "fake")) else "real"
         self.connected = False
         self._devices = None
         self._camera = None
+        self._sim = None
         self._limits = (EXPOSURE_MIN_S, EXPOSURE_MAX_S)
+
+    def set_frames_mode(self, frames):
+        """Bascule entre poses réelles et poses fabriquées, sans refermer la caméra."""
+        self.frames_mode = ("simulated" if str(frames).lower().startswith(("sim", "fake"))
+                            else "real")
 
     def connect(self) -> bool:
         from devices_bridge import devices_module
@@ -184,6 +192,11 @@ class DevicesCamera:
     def expose(self, exposure_s: float) -> CameraFrame:
         if not self.connected or self._camera is None:
             raise CameraUnavailable("caméra non connectée")
+        if self.frames_mode == "simulated":          # données fabriquées, matériel ouvert
+            if self._sim is None:
+                self._sim = SimulatedCamera(spool=self.spool)
+                self._sim.connect()
+            return self._sim.expose(exposure_s)
         result = self._camera.expose(float(exposure_s), self.spool,
                                      extra_header=self.extra_header)
         frame = frame_from_exposure(result)
@@ -192,6 +205,12 @@ class DevicesCamera:
         except Exception:
             pass
         return frame
+
+    def apply_correction(self, correction_px):
+        """Pose fabriquée : la monture simulée suit les corrections ; la vraie monture est
+        pilotée séparément par mount_link.py."""
+        if self.frames_mode == "simulated" and self._sim is not None:
+            self._sim.apply_correction(correction_px)
 
     def close(self):
         try:
@@ -207,6 +226,42 @@ class DevicesCamera:
         self.connected = False
 
 
+class HybridCamera(SimulatedCamera):
+    """Ouvre la vraie caméra et la vraie monture, mais rend des poses synthétiques.
+
+    C'est le mode à utiliser quand le matériel est branché et doit vraiment se connecter
+    (le bouton Connect parle à ASCOM, la caméra s'ouvre, la monture s'ouvre) alors que le
+    tube ne pointe pas le ciel : les images, les étoiles et les courbes affichées sont
+    fabriquées, mais la connectivité est réelle.
+
+    Les limites de pose sont celles de la vraie caméra : une pose hors plage est refusée
+    comme sur le terrain.
+    """
+
+    def __init__(self, server=None, device_id=None, spool=DEFAULT_SPOOL, **sim_kwargs):
+        sim_kwargs = {k: v for k, v in sim_kwargs.items()
+                      if k in ("shape", "n_stars", "drift_px", "seed")}
+        super().__init__(spool=spool, **sim_kwargs)
+        self.real = DevicesCamera(server=server, device_id=device_id, spool=spool)
+        self._limits = (EXPOSURE_MIN_S, EXPOSURE_MAX_S)
+
+    def connect(self) -> bool:
+        self.real.connect()                  # vraie caméra : échoue si ASCOM ne répond pas
+        self.connected = self.real.connected
+        self._limits = self.real.exposure_limits()
+        return self.connected
+
+    def exposure_limits(self):
+        return self._limits
+
+    def is_simulated(self) -> bool:
+        return True
+
+    def close(self):
+        self.real.close()
+        self.connected = False
+
+
 def _write_fits(path, image, header):
     """Écrit un FITS avec le writer du dépôt (même code que la caméra réelle)."""
     from frame_io import _READER
@@ -215,14 +270,21 @@ def _write_fits(path, image, header):
     _READER.write_fits(path, image, header)
 
 
-def make_camera(kind=None, **kwargs):
-    """Caméra selon `kind` : "devices" (défaut) ou "simulated" (STARTRACKER_CAMERA)."""
+def make_camera(kind=None, frames=None, **kwargs):
+    """Caméra selon `kind` et `frames` (ou STARTRACKER_CAMERA / STARTRACKER_FRAMES).
+
+    kind   : "devices" (défaut) ou "simulated" (aucun matériel).
+    frames : "real" (défaut) ou "simulated" — déconnecte les données du matériel tout en
+             gardant la vraie caméra et la vraie monture ouvertes (mode hybride).
+    """
     kind = (kind or os.environ.get("STARTRACKER_CAMERA") or "devices").lower()
+    frames = (frames or os.environ.get("STARTRACKER_FRAMES") or "real").lower()
     if kind.startswith("sim"):
         return SimulatedCamera(**{k: v for k, v in kwargs.items()
                                   if k in ("shape", "n_stars", "drift_px", "seed", "spool")})
-    return DevicesCamera(**{k: v for k, v in kwargs.items()
-                            if k in ("server", "device_id", "spool", "extra_header")})
+    devices_kwargs = {k: v for k, v in kwargs.items()
+                      if k in ("server", "device_id", "spool", "extra_header")}
+    return DevicesCamera(frames=frames, **devices_kwargs)
 
 
 # ======================================================================================
@@ -236,11 +298,12 @@ class ImagingLoop:
     image_scale : réduire l'image (les coordonnées suivent, cf. frontend_adapter).
     """
 
-    def __init__(self, camera, controller="lstm", *, plate_scale=1.1, latency=1,
+    def __init__(self, camera, controller="lstm", *, mount=None, plate_scale=1.1, latency=1,
                  worm_period_s=600.0, lost_px=200.0, ckpt=None, camera_angle_deg=None,
                  flip=False, image_every=1, image_scale=1.0, max_stars=None,
                  frame_budget_ms=333.3, pipeline=None, on_fault=None):
         self.camera = camera
+        self.mount = mount          # MountLink (mount_link.py) ou None
         self.controller_kind = controller
         self.plate_scale, self.camera_angle_deg, self.flip = plate_scale, camera_angle_deg, flip
         self.image_every = max(0, int(image_every))
@@ -388,6 +451,13 @@ class ImagingLoop:
                 apply = getattr(self.camera, "apply_correction", None)
                 if apply is not None:                  # caméra simulée : monture dans le même objet
                     apply(status["correction_px"])
+                if self.mount is not None and status.get("correction_px")                         and any(abs(float(v)) > 1e-9 for v in status["correction_px"]):
+                    try:                            # vraie monture : impulsions de guidage
+                        sent = self.mount.apply(status["correction_px"], self.plate_scale)
+                        if sent:
+                            message["mount_command"] = sent
+                    except Exception as mount_error:
+                        message["mount_command"] = {"error": str(mount_error)}
             except Exception as error:
                 self._fault(f"traitement de la pose impossible : {error}")
                 return
