@@ -172,8 +172,13 @@ app = FastAPI(title="Star tracker - imaging backend", version="2.0", lifespan=li
 # ======================================================================================
 @app.post("/api/connect")
 def connect():
-    """Ouvre la caméra (et la monture si elle répond). Répond toujours 200."""
-    loop = get_loop()
+    """Ouvre la caméra (et la monture si elle répond). Répond toujours 200.
+
+    Ne reconfigure pas la boucle : si une session tourne déjà (Fake data, Loop...),
+    get_loop() avec les réglages par défaut refuserait et renverrait 409, alors que le
+    bouton Connect du frontend doit simplement réouvrir les appareils.
+    """
+    loop = _loop if _loop is not None else get_loop()
     camera_ok, detail = False, None
     try:
         camera_ok = bool(loop.connect_camera())
