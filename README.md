@@ -13,7 +13,8 @@ still on the sensor, with an LSTM that predicts the drift of the field.
 | [`devices/`](devices/README.md) | Mount and camera control (ASCOM Alpaca, Python) | hardware |
 | [`src/guiding/preprocessing/`](src/guiding/preprocessing/) | Image calibration, star detection, star matching | preprocessing |
 | [`src/guiding/lstm/`](src/guiding/lstm/README.md) | The LSTM: features, training, trained model, live guider; the simulator and the closed-loop test bench | LSTM + dataset |
-| [`src/guiding/pipeline/`](src/guiding/pipeline/README.md) | **`GuidingPipeline`**: one call per frame, image in, correction + status out (frontend entry point); end-to-end test with simulated images | pipeline |
+| [`src/guiding/pipeline/`](src/guiding/pipeline/README.md) | **`GuidingPipeline`**: one call per frame, image in, correction + status out; **`backend.py`**, the server the frontend talks to; end-to-end test with simulated images | pipeline |
+| `star_tracker_frontend.py` | The guiding console (desktop app); protocol in "Star tracker - backend to frontend interface.md" | frontend |
 | `tests/` | Unit tests (`python -m pytest tests/ -q`) | all |
 
 ## Processing chain
@@ -39,6 +40,8 @@ pip install -r requirements.txt           # numpy, scipy, torch, astropy, opencv
 python -m pytest tests/ -q                # all tests
 cd src/guiding/pipeline
 python end_to_end.py --minutes 10         # whole chain on a simulated night, with images
+uvicorn backend:app --port 8000           # backend for the frontend (simulated camera and mount)
+python ../../../star_tracker_frontend.py --backend http://localhost:8000   # in a second terminal
 ```
 
 Hardware layer: see [`devices/README.md`](devices/README.md) (ASCOM 7, `alpyca`).

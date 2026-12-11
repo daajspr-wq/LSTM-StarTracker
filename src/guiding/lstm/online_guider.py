@@ -65,6 +65,10 @@ class OnlineGuider:
         self.k = 0
         self.sent, self.total_sent = [], np.zeros(2)
         self.name = "LSTM" + (" + online adaptation" if adapt else "")
+        # forecasts, for display and live scoring (they do not change the correction)
+        self.forecasts = {}          # frame index -> (predicted open-loop position, scale)
+        self.next_error = None       # predicted measured error at the NEXT frame, px
+        self.live_loss = None        # loss of the forecast that targeted the current frame
 
     def step(self, m):
         """m = interfaces.Measurement(t, stars). Matches the stars against frame 0 with
@@ -89,13 +93,19 @@ class OnlineGuider:
         # the correction applied AT frame k is the one sent `lat` steps earlier
         u_applied = self.sent[k - lat] if k >= lat else np.zeros(2)
         self.fs.push(t, e, u_applied, sat)
+        self._score_forecast(k)
 
         out = np.zeros(2)
+        self.next_error = None
         w = self.fs.window()
         if w is not None:
             x, ref, sc = w
             y_hat = np.asarray(self.predict(x[None]), float).reshape(2)
-            want = ref + y_hat * sc - self.total_sent
+            ol_hat = ref + y_hat * sc                 # open-loop position at frame k + lat + 1
+            self.forecasts[k + lat + 1] = (ol_hat, sc)
+            self.forecasts.pop(k - 10, None)
+            self.next_error = self._error_next_frame(k, ol_hat, ref)
+            want = ol_hat - self.total_sent
             out = np.array(clamp_correction(want[0], want[1], self.max_shift, self.deadband))
         self.sent.append(out)
         self.total_sent = self.total_sent + out
@@ -103,6 +113,27 @@ class OnlineGuider:
                 and k % self.adapt_every == 0:
             self._adapt(k)
         return float(out[0]), float(out[1])
+
+    def _error_next_frame(self, k, ol_hat, ref):
+        """Forecast of the error that will be MEASURED at frame k + 1 (px vs frame 0).
+        The network forecasts lat + 1 frames ahead; for one frame ahead the open-loop
+        position is interpolated linearly between now and that forecast. Corrections already
+        applied before frame k + 1 are then subtracted (fs.cum), as the camera will see them."""
+        h = self.latency + 1
+        now = self.fs.ol[k] if np.isfinite(self.fs.ol[k]).all() else ref
+        ol_next = now + (ol_hat - now) / h
+        return ol_next - self.fs.cum
+
+    def _score_forecast(self, k):
+        """Huber loss (delta 1, normalised units, as in training) of the forecast made
+        lat + 1 frames ago for this frame; None if there is none or no measurement."""
+        self.live_loss = None
+        f = self.forecasts.pop(k, None)
+        ol = self.fs.ol[k]
+        if f is None or not np.isfinite(ol).all():
+            return
+        r = np.abs((ol - f[0]) / f[1])
+        self.live_loss = float(np.mean(np.where(r <= 1, 0.5 * r ** 2, r - 0.5)))
 
     def _adapt(self, k):
         torch = self.torch

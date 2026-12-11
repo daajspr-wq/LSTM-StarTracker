@@ -40,8 +40,8 @@ from reference_frame import Offset          # lstm/
 
 SAT_AMP = 60000.0
 STATUS_FIELDS = ("frame", "t", "state", "message", "error_px", "error_arcsec",
-                 "correction_px", "n_stars", "n_matched", "reference_star", "stars",
-                 "timing_ms")
+                 "correction_px", "forecast_error_px", "lstm_loss", "n_stars", "n_matched",
+                 "target", "reference_star", "stars", "timing_ms")
 STATES = ("reference", "warming_up", "guiding", "no_measurement", "lost")
 
 
@@ -226,6 +226,8 @@ class GuidingPipeline:
             else:
                 state = "guiding"
 
+        fc = getattr(self.controller, "next_error", None)
+        loss = getattr(self.controller, "live_loss", None)
         ref_now = None
         if self.ref_star0 is not None:
             off = e if e is not None else np.zeros(2)
@@ -241,8 +243,12 @@ class GuidingPipeline:
             "error_arcsec": None if e is None else [float(e[0] * self.plate_scale),
                                                     float(e[1] * self.plate_scale)],
             "correction_px": [float(corr[0]), float(corr[1])],
+            "forecast_error_px": None if fc is None else [float(fc[0]), float(fc[1])],
+            "lstm_loss": loss,
             "n_stars": len(stars),
             "n_matched": int(n_matched),
+            "target": None if self.ref_star0 is None else
+            {"x": float(self.ref_star0["x"]), "y": float(self.ref_star0["y"])},
             "reference_star": ref_now,
             "stars": [{k: float(s[k]) for k in ("x", "y", "fwhm", "fwhm_a", "fwhm_b",
                                                  "theta", "amp", "flux")} for s in shown],

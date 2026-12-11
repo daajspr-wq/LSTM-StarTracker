@@ -93,3 +93,61 @@ def test_pipeline_without_stars_does_not_crash():
     pipe = GuidingPipeline(controller="p")
     s = pipe.step(generate_noisy_background((240, 320), rng=np.random.default_rng(0)), t=0.0)
     assert s["state"] == "no_measurement" and s["correction_px"] == [0.0, 0.0]
+
+
+# ---------------------------------------------------------------------- frontend link
+def _two_frontend_messages():
+    from frontend_adapter import to_frontend
+    from guiding_pipeline import GuidingPipeline
+    rng = np.random.default_rng(4)
+    pipe = GuidingPipeline(controller="lstm", worm_period_s=600)
+    out = []
+    for k, shift in enumerate([(0, 0), (2.0, -1.0)]):
+        img = _frame(shift, rng)
+        out.append(to_frontend(pipe.step(img, t=float(k)), k, image=img))
+    return out
+
+
+def test_frontend_message_follows_the_interface_document():
+    import base64
+    import cv2
+    m0, m1 = _two_frontend_messages()
+    for key in ("iteration", "timestamp", "image", "stars", "guide_star", "target", "error",
+                "prediction", "command", "lstm_loss", "loop_time_ms"):
+        assert key in m1
+    json.dumps(m1, allow_nan=False)                       # plain JSON, no NaN
+    assert m0["error"] is None and m0["iteration"] == 0 and m1["iteration"] == 1
+    assert m1["error"]["x"] == pytest.approx(2.0, abs=0.2)
+    assert m1["guide_star"]["x"] - m1["target"]["x"] == pytest.approx(m1["error"]["x"])
+    assert set(m1["command"]) == {"ra", "dec"}
+    gray = cv2.imdecode(np.frombuffer(base64.b64decode(m1["image"]), np.uint8), cv2.IMREAD_UNCHANGED)
+    assert gray.dtype == np.uint8 and gray.ndim == 2      # 8-bit, already stretched
+
+
+def test_frontend_parses_our_messages():
+    """Feeds our messages to the History class of star_tracker_frontend.py itself."""
+    pytest.importorskip("PySide6")
+    pytest.importorskip("pyqtgraph")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    sys.path.insert(0, ROOT)
+    import star_tracker_frontend as fe
+    h = fe.History()
+    for m in _two_frontend_messages():
+        h.add(m)
+    assert len(h) == 2
+    assert h.col("ex")[1] == pytest.approx(2.0, abs=0.2)
+    assert np.isfinite(h.col("ca")[1])                    # the mount-correction graph gets data
+
+
+def test_backend_routes():
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+    import backend
+    c = TestClient(backend.app)
+    assert c.get("/api/status").json() == {"camera": False, "mount": False, "guiding": False}
+    r = c.post("/api/guiding/start")
+    assert r.status_code == 409 and "detail" in r.json()
+    assert c.post("/api/connect").json() == {"camera": True, "mount": True}
+    assert c.get("/api/guiding/latest").json() is None
+    assert c.post("/api/guiding/stop").status_code == 200
