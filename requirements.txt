@@ -1,0 +1,8 @@
+# Guiding pipeline (src/guiding/) and tests. Hardware layer: see devices/requirements.txt
+numpy>=1.24
+scipy>=1.10
+torch>=2.4
+astropy>=5.0
+opencv-python>=4.8
+matplotlib>=3.7
+pytest>=7
